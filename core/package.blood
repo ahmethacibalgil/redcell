@@ -3,7 +3,7 @@
 /// `.Fs` is for what reads and writes files, `.Scheduler` for the calls that end in `_wide`. All else needs no access.
 Package {
     name: "redcell"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "."
     caps: [.Fs, .Scheduler]
     deps: [Dep { name: "csv", source: .Blood }]

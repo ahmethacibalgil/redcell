@@ -2,7 +2,7 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Before `1.0.0` any version may break compatibility.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-30
 
 ### Added
 - `Chart.digits` sets how exactly a chart writes its numbers: `.Usual`, `.Count(6)` or `.All`. `profile_with`, `insight_with`, `exam_with`, `amount_exam_with` and `html_with` do the same for pages and tables.

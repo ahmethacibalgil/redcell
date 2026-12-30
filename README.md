@@ -15,7 +15,7 @@ Data science in [Blood](https://github.com/anomalyco/blood), from a messy CSV fi
 | 7. Save | models as plain JSON that runs no code when opened, and that know when new rows no longer look like the old ones |
 
 > [!WARNING]
-> **Early version (`v0.2.0`).** Any version before `1.0.0` may change the API. Tested with Blood 0.0.26 on macOS arm64 and on Linux x86_64 and arm64.
+> **Early version (`v0.3.0`).** Any version before `1.0.0` may change the API. Tested with Blood 0.0.26 on macOS arm64 and on Linux x86_64 and arm64.
 
 ## The report
 
@@ -46,7 +46,7 @@ t.profile_with("Flats", .All)?     // the same for a whole page
 ## Install
 
 ```sh
-blood pkg add github:ahmethacibalgil/redcell@v0.2.0 --name redcell --path core --caps .Fs,.Scheduler
+blood pkg add github:ahmethacibalgil/redcell@v0.3.0 --name redcell --path core --caps .Fs,.Scheduler
 ```
 
 Your own `package.blood` has to allow both too: `caps: [.Fs, .Scheduler, .Stdio]`. `.Fs` is for the functions that read and write files, `.Scheduler` for the calls that end in `_wide`. Nothing in the package opens the network.

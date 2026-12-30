@@ -2,7 +2,7 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Before `1.0.0` any version may break compatibility.
 
-## [0.0.1] - 2026-12-30
+## [0.1.0] - 2026-12-30
 
 ### Added
 - Tables: CSV reading and writing (`texts` keeps codes as written), summaries, warnings, cleaning, grouping, joins, pivots.
@@ -10,4 +10,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Bef
 - Models: ridge and logistic regression, nearest neighbors, decision tree, random forest (on all cores with `train_wide`), gradient boosting, with preparation learned from the training rows only.
 - Measures: confusion matrix, precision, recall, F1, ROC, cross-checks, and HTML reports for classes and for amounts that lead back to the tested rows.
 - An example that joins a model with rules in CEL.
+- `Error.message`, a sentence for every error.
+- Tests with hostile files and texts, and benchmarks at three sizes.
 - Models saved as JSON and checked when opened.

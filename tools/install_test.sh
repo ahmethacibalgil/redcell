@@ -11,7 +11,11 @@ cd "$work/repo"
 git init -q
 git add -A
 git -c user.name=test -c user.email=test@example.invalid commit -qm test
-git tag v0.0.1
+# The flags of the command in the README, so that the two cannot drift apart.
+flags=$(sed -n 's/^blood pkg add github:[^ ]*@\(v[0-9.]*\) /--tag \1 /p' "$here/README.md")
+version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' "$here/core/package.blood")
+case "$flags" in "--tag v$version "*) ;; *) echo "README and package.blood name different versions" >&2; exit 1 ;; esac
+git tag "v$version"
 cd "$work/app"
 cat > package.blood <<'END'
 Package { name: "app", entry: "app.main", toolchain: "0.0.26", caps: [.Fs, .Scheduler, .Stdio] }
@@ -31,9 +35,6 @@ pub fn main() -> u8 fails { redcell.Error, std.sys.IoError } {
     }
 }
 END
-# The flags of the command in the README, so that the two cannot drift apart.
-flags=$(sed -n 's/^blood pkg add github:[^ ]*@\(v[0-9.]*\) /--tag \1 /p' "$here/README.md")
-test -n "$flags"
 # shellcheck disable=SC2086
 blood pkg add "file://$work/repo" $flags
 blood check

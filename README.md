@@ -15,7 +15,7 @@ Data science in [Blood](https://github.com/anomalyco/blood), from a messy CSV fi
 | 7. Save | models as plain JSON that runs no code when opened |
 
 > [!WARNING]
-> **Pre-alpha (`v0.0.1`).** Any version before `1.0.0` may change the API. Tested with Blood 0.0.26 on macOS arm64 and Linux arm64.
+> **Early version (`v0.1.0`).** Any version before `1.0.0` may change the API. Tested with Blood 0.0.26 on macOS arm64 and on Linux x86_64 and arm64.
 
 ## The report
 
@@ -30,10 +30,32 @@ Each is one HTML file that loads nothing from the network. **It contains the row
 ## Install
 
 ```sh
-blood pkg add github:ahmethacibalgil/redcell@v0.0.1 --name redcell --path core --caps .Fs,.Scheduler
+blood pkg add github:ahmethacibalgil/redcell@v0.1.0 --name redcell --path core --caps .Fs,.Scheduler
 ```
 
 Your own `package.blood` has to allow both too: `caps: [.Fs, .Scheduler, .Stdio]`. `.Fs` is for the four functions that read and write files, `.Scheduler` for `train_wide`. Nothing in the package opens the network.
+
+## Quick start
+
+`main.blood` of a project with `namespace app`:
+
+```blood
+namespace app
+
+const FLATS: str = "area,town,price\n50,Oba,100\n70,Oba,140\n90,Kestel,170\n60,Kestel,115\n80,Oba,160\n"
+
+pub fn main() -> u8 fails { redcell.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let flats = redcell.parse_csv(std.bytes.of_str(FLATS), redcell.CsvReader {})?
+        let model = redcell.train(flats, redcell.Training { target: "price", learner: .Line {} })?
+        std.sys.Stdio.write_out(flats.group(["town"], [("price", .Mean)])?.show(5))?
+        std.sys.write_text("prices.html", model.amount_exam(flats, "Flats")?.html()?)?
+        0
+    }
+}
+```
+
+`blood run app.main` prints the mean price per town and writes a report to open in a browser.
 
 ## Try it
 
@@ -63,6 +85,21 @@ let (learn, unseen) = t.drop_repeats([])?.split(redcell.Split { share: 0.3, even
 let model = redcell.train(learn, redcell.Training { target: "sold", learner: .Forest {} })?
 let report = model.exam(unseen, "yes", "Which flats does this model get wrong?")?.html()?
 ```
+
+## The main calls
+
+| Call | What it gives |
+|---|---|
+| `read_csv(path, CsvReader {})`, `parse_csv(bytes, ...)` | A `Table` |
+| `t.info()`, `t.describe()`, `t.warnings()`, `t.profile(title)` | What is in the table and what looks wrong |
+| `t.filter`, `t.fill`, `t.sort`, `t.group`, `t.join`, `t.pivot`, `t.split` | A new `Table`; only `t.put` changes one |
+| `t.histogram`, `t.scatter`, `t.lines`, `t.bars`, `t.boxes`, `t.heat` | A `Chart`, with `chart.svg()` |
+| `train(t, Training { target, learner })`, `train_wide(...)` | A `Model`. Learners: `.Line`, `.Logistic`, `.Neighbors`, `.Tree`, `.Forest`, `.Boost` |
+| `m.predict(t)`, `m.chances(t, class)`, `m.effects(t, class)`, `m.score(t)` | Answers, chances, and what pushed them |
+| `m.exam(t, class, title)`, `m.amount_exam(t, title)` | The report, with `.html()` |
+| `write_model(m, path)`, `read_model(path)` | The model as JSON |
+
+Every failure is a `redcell.Error` to branch on, and `e.message()` says it in a sentence, such as `there is no column "price"`. Only the calls that take a path can also fail with `std.sys.IoError`.
 
 ## Coming from Python
 
@@ -97,11 +134,12 @@ Different on purpose:
 
 ## How it is tested
 
-Results are compared with pandas 3.1.2 and scikit-learn 1.10.0 on small tables: summaries, correlations, fills, groups, joins, pivots, sorting, all models but the forest, and all scores. A forest depends on chance, so it only has to score as well as scikit-learn's. The scripts in `tools/` made the expected values. Other tests feed random text through CSV and damaged files to `open_model`, also under Blood's fuzzer.
+Results are compared with pandas 3.1.2 and scikit-learn 1.10.0 on small tables: summaries, correlations, fills, groups, joins, pivots, sorting, all models but the forest, and all scores. A forest depends on chance, so it only has to score as well as scikit-learn's. The scripts in `tools/` made the expected values. Other tests feed random text through CSV and damaged files to `open_model`, also under Blood's fuzzer. `core/adversarial_tests.blood` puts script and markup into every title, name and cell, and checks that no page gains a tag.
 
 ```sh
 blood check && blood test redcell && blood lint
 blood test redcell --engine vm --fuzz 30s
+sh tools/install_test.sh    # installs it from Git into an empty project
 ```
 
 ## Speed
@@ -125,6 +163,23 @@ Python is faster at the table work and at logistic regression. The forests are a
 python3 tools/bench.py              # writes bench.csv and times Python
 blood build bench.main --release && ./bench
 ```
+
+How the main steps grow, medians from `blood bench benchmarks` on the same laptop:
+
+| Rows | 100 | 10,000 | 100,000 |
+|---|---|---|---|
+| read CSV, 5 columns | 17 µs | 1.5 ms | 15 ms |
+| mean and median per group | 6 µs | 0.6 ms | 7.3 ms |
+| ridge regression | 18 µs | 2.1 ms | 24 ms |
+
+An HTML report takes 45 µs for 100 tested rows, 0.4 ms for 1000 and 1.8 ms for 5000.
+
+## Files from strangers
+
+- Texts from the data cannot become markup or script in a chart, a page or a report. The pages load nothing from the network.
+- `read_csv` stops at `max_cells`. Long names are cut in charts, so that they cannot fill the page.
+- A saved model is data. Opening one runs no code, and a damaged one is refused.
+- What is not covered: the size of a file in bytes, the size of a saved model, and formulas in CSV. See the limits below.
 
 ## Limits
 

@@ -4,7 +4,7 @@
 /// needs no access.
 Package {
     name: "redcell"
-    version: "0.0.1"
+    version: "0.1.0"
     src: "."
     caps: [.Fs, .Scheduler]
     deps: [Dep { name: "csv", source: .Blood }]

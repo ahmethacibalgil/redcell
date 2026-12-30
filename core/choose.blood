@@ -1,0 +1,92 @@
+/// Leaving out columns that a model gains nothing from.
+namespace redcell
+
+pub struct Choosing {
+    /// The column to predict. It is never left out.
+    pub target: str
+    /// Two number columns whose correlation is at least this far from 0 say the same, and the first one stays.
+    pub alike: f64 = 0.98
+    /// If given, it is trained on most of the rows, and columns that do not help it on the others are left out.
+    /// `.Lasso` gives no weight to such columns to begin with. Its target and features are set here.
+    pub by: Option<Training> = .None
+    pub seed: u64 = 0
+}
+
+/// Which columns to keep, and why the others can go.
+pub struct Chosen {
+    /// Without the target, ready for `Training.features`.
+    pub keep: Vec<str>
+    /// The columns that can go, each with the reason.
+    pub drop: Vec<(str, str)>
+}
+
+pub fn Chosen.table(c: Chosen) -> Table fails { Error } {
+    let out = Table.new()
+    out.put("column", .Texts([.Some(d.0.clone()) for d in c.drop]))?
+    out.put("reason", .Texts([.Some(d.1.clone()) for d in c.drop]))?
+    out
+}
+
+/// Finds columns without use: the same value everywhere, another text in every row, a copy of an earlier column, or
+/// no help to a model. Give it training rows only, as a choice that saw the test rows makes the score too good.
+pub fn Table.choose(t: Table, o: Choosing) -> Chosen fails { Error } {
+    if !(o.alike > 0.0 && o.alike <= 1.0) { fail .BadOption { name: "alike" } }
+    let _ = t.data(o.target)?
+    let out = Chosen { keep: [], drop: [] }
+    // For each kept column its groups, and its distances to the mean if it holds numbers.
+    let seen: Vec<(Vec<u64>, Vec<f64>)> = []
+    for c in t.columns {
+        if c.name == o.target { continue }
+        let g = group_cells(c.data)
+        let there = t.rows - c.data.missing()
+        let is_text = c.data is .Texts(_)
+        if there == 0 {
+            out.drop.push((c.name.clone(), "no value at all"))
+            continue
+        }
+        if g.first.len() == 1 {
+            out.drop.push((c.name.clone(), "the same value in every row"))
+            continue
+        }
+        if is_text && t.rows > 2 && there == t.rows && g.first.len() == t.rows {
+            out.drop.push((c.name.clone(), "another text in every row"))
+            continue
+        }
+        let line: Vec<f64> = if c.data is .Numbers(v) { if there == t.rows { evened(v) } else { [] } } else { [] }
+        let twin: Option<str> = .None
+        for i in 0..seen.len() {
+            // Groups are numbered by their first rows, so columns that tell the same rows apart have equal numbers.
+            if seen[i].0 == g.of_row {
+                twin = .Some("tells the same rows apart as ${out.keep[i]}")
+                break
+            }
+            if line.is_empty() || seen[i].1.is_empty() { continue }
+            let link = product(line, seen[i].1)
+            if std.f64.abs(link) >= o.alike {
+                twin = .Some("correlation of ${short(.Number(link))} with ${out.keep[i]}")
+                break
+            }
+        }
+        if twin is .Some(why) {
+            out.drop.push((c.name.clone(), why.clone()))
+            continue
+        }
+        out.keep.push(c.name.clone())
+        seen.push((g.of_row.clone(), move line))
+    }
+    let .Some(way) = o.by else { return out }
+    if out.keep.is_empty() { fail .Empty }
+    let plan = way.clone()
+    plan.target = o.target.clone()
+    plan.features = out.keep.clone()
+    let (learn, check) = t.split(Split { share: 0.3, seed: o.seed })?
+    let found = train(learn, plan)?.importance(check, .Usual, 3, o.seed)?
+    let losses = Map.new<str, f64>()
+    for r in 0..found.rows { losses.insert(found.cell("column", r)?.text(), found.numbers("loss")?[r]) }
+    let keep: Vec<str> = []
+    for name in out.keep {
+        if (losses.lookup(name) ?? 0.0f64) > 0.0f64 { keep.push(name.clone()) } else { out.drop.push((name.clone(), "no help to the model")) }
+    }
+    out.keep = keep
+    out
+}

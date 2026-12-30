@@ -1,0 +1,31 @@
+namespace redcell
+
+test "columns without use are left out, each with its reason" {
+    let homes = many_homes(3000, 5)?
+    let state: u64 = 8
+    let size = homes.numbers("size")?
+    homes.put("feet", .Numbers([x * 10.7639 for x in size]))?
+    homes.put("land", .Texts(Vec.filled(3000, .Some("Turkey"))))?
+    homes.put("id", .Texts([.Some("home $i") for i in 0..3000u64]))?
+    homes.put("nothing", .Numbers(Vec.filled(3000, std.f64.NAN)))?
+    let towns: Vec<Option<str>> = [.Some("town ${homes.cell("town", r)?.text()}") for r in 0..3000u64]
+    homes.put("place", .Texts(towns))?
+    homes.put("near size", .Numbers([-x + part_of_one(mut state) for x in size]))?
+    homes.put("noise", .Numbers([part_of_one(mut state) for _ in 0..3000u64]))?
+    let plain = homes.drop(["sold"])?.choose(Choosing { target: "price" })?
+    assert plain.keep == ["size", "age", "town", "noise"]
+    let why = plain.table()?
+    assert why.rows == 6 && why.cell("reason", 0)? == .Text("tells the same rows apart as size")
+    assert why.cell("reason", 1)? == .Text("the same value in every row")
+    let o = Choosing { target: "price", by: .Some(Training { target: "", learner: .Lasso { alpha: 5.0 } }) }
+    let best = homes.drop(["sold"])?.choose(o)?
+    assert best.keep.contains("size") && !best.keep.contains("noise")
+}
+
+test "choosing columns checks what it is given" {
+    let t = Table.new()
+    t.put("a", .Numbers([1.0, 2.0, 3.0]))?
+    assert (try { t.choose(Choosing { target: "b" })? }).is_err()
+    assert (try { t.choose(Choosing { target: "a", alike: 0.0 })? }).is_err()
+    assert t.choose(Choosing { target: "a" })?.keep.is_empty()
+}

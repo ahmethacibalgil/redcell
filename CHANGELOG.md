@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Bef
 ## [Unreleased]
 
 ### Added
+- `choose` finds columns without use: constant, repeated, too alike, or no help to a model.
+- `find_clusters_wide` finds the same clusters on all cores.
 - `drift` compares new rows with those a model was trained on: an index, a test and plain sentences per column, and a page. It also works on two tables.
 - `importance`, `partial`, `credit` (Shapley values) and `insight` tell what a model relies on. `Board.html` and `Clusters.chart` show a search and clusters.
 - `automl` tries several learners and options and gives the best model, or a few joined. `tune` does the same for ways of your own, `vary` draws them. Both have a `_wide` form for all cores with the same result.

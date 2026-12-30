@@ -63,7 +63,9 @@ priv fn group_codes(columns: [Vec<u64>], rows: u64) -> Groups {
     // hard to write. If someone manages it anyway, sorting takes over.
     let steps: u64 = 0
     let start: u64 = rows
-    for c in columns { for code in c { start = mixed(start ^ code) } }
+    // The place counts too, or a cell that is there twice would cancel itself.
+    for c in columns { for r in 0..rows { start ^= mixed(c[r] ^ r << 32 ^ r) } }
+    start = mixed(start)
     let hashes: Vec<u64> = Vec.filled(rows, start)
     for c in columns { for r in 0..rows { hashes[r] = mixed(hashes[r] ^ c[r]) } }
     // Each slot is empty (0) or holds a group plus one. At most half of them are in use.
@@ -77,8 +79,9 @@ priv fn group_codes(columns: [Vec<u64>], rows: u64) -> Groups {
             let g = slots[at] - 1
             let twin = first[g]
             if hashes[twin] == hashes[r] {
+                // With one column no two codes have the same hash.
                 let is_same = true
-                for c in columns { if c[twin] != c[r] { is_same = false } }
+                if columns.len() > 1 { for c in columns { if c[twin] != c[r] { is_same = false } } }
                 if is_same {
                     found = .Some(g)
                     break

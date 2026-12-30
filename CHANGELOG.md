@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Bef
 
 ### Added
 - `choose` finds columns without use: constant, repeated, too alike, or no help to a model.
-- `join_here` joins without a copy of the first table.
+- `join_here` joins without a copy of the first table, and `join_wide` copies it on all cores.
 - `find_clusters_wide` finds the same clusters on all cores.
 - `drift` compares new rows with those a model was trained on: an index, a test and plain sentences per column, and a page. It also works on two tables.
 - `importance`, `partial`, `credit` (Shapley values) and `insight` tell what a model relies on. `Board.html` and `Clusters.chart` show a search and clusters.

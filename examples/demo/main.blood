@@ -27,6 +27,9 @@ pub fn main() -> u8 fails { redcell.Error, std.sys.IoError } {
         // 4. Prepare. The model learns its own scaling from the training rows only.
         let (learn, unseen) = flats.split(redcell.Split { share: 0.3, seed: 1, even: "sold_in_90_days" })?
 
+        // Which columns say something about the sale? Asked of the training rows only.
+        for d in learn.choose(redcell.Choosing { target: "sold_in_90_days" })?.drop { say("${d.0} can go: ${d.1}\n")? }
+
         // 5. Train.
         let best = redcell.Training { target: "sold_in_90_days", learner: .Logistic {} }
         for (name, learner) in [("logistic", redcell.Learner.Logistic {}), ("neighbors", .Neighbors { count: 15 }), ("tree", .Tree { depth: 4, leaf: 10 }), ("forest", .Forest { trees: 100, leaf: 3 }), ("boosting", .Boost { rounds: 60, depth: 2 })] {
@@ -34,6 +37,11 @@ pub fn main() -> u8 fails { redcell.Error, std.sys.IoError } {
             say("$name: ${percent(redcell.mean(scores))} right in cross-checks\n")?
         }
         let model = redcell.train(learn, best)?
+
+        // Or let it search by itself, on all cores.
+        let contest = provide { std.tasks.PoolTasks } { redcell.automl_wide(learn, redcell.AutoMl { target: best.target.clone(), metric: .Area, budget: 24 })? }
+        say("\n${contest.board.table()?.show(3)}")?
+        std.sys.write_text("contest.html", contest.board.html("Which learner knows what sells?")?)?
 
         // 6. Measure on rows the model has never seen.
         let result = redcell.confusion(unseen.data("sold_in_90_days")?, model.predict(unseen)?)?
@@ -45,11 +53,26 @@ pub fn main() -> u8 fails { redcell.Error, std.sys.IoError } {
         say("price: ${percent(worth.score(unseen)?)} of the variance explained\n")?
         std.sys.write_text("prices.html", worth.amount_exam(unseen, "Which prices does this model get wrong?")?.html()?)?
 
+        // What does it rely on, and how sure is it of a price?
+        std.sys.write_text("insight.html", worth.insight(unseen, "What makes a flat dear?")?)?
+        let sure = redcell.train_with_margins(learn, redcell.Training { target: "price", learner: .Binned { rounds: 60, leaf: 10 }, features: ["town", "area", "age", "sea_m", "sea_view"] }, redcell.Folds { count: 5 })?
+        say("prices that hold in 9 of 10 cases:\n${sure.intervals(unseen, 0.9)?.show(3)}")?
+
+        // Groups of similar flats, without telling it what to look for.
+        let groups = redcell.find_clusters(flats, redcell.Clustering { features: ["area", "age", "sea_m"], count: 3 })?
+        say("\n${groups.table()?.show(3)}")?
+
+        // Next year's flats are larger. Does the model still know them?
+        let later = unseen.clone()
+        later.put("area", .Numbers([x * 1.4 for x in unseen.numbers("area")?]))?
+        for note in model.drift(later)?.notes() { say("- $note\n")? }
+        std.sys.write_text("drift.html", model.drift(later)?.html("Next year's flats")?)?
+
         // 7. Save, open again, and use.
         redcell.write_model(model, "model.json")?
         let again = redcell.read_model("model.json")?
         assert again.raw(unseen)?.data == model.raw(unseen)?.data
-        say("wrote profile.html, charts.html, report.html, prices.html and model.json\n")?
+        say("wrote profile.html, charts.html, contest.html, report.html, prices.html, insight.html, drift.html and model.json\n")?
         0
     }
 }

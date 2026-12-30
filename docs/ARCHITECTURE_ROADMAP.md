@@ -4,7 +4,7 @@ One package, pure Blood, no network, no foreign code. Python is only used in `to
 
 ## Rules for every change
 
-- Results of existing calls stay the same unless a bug is fixed. New public options get defaults; public enums do not grow, new choices get new enums.
+- Results of existing calls stay the same unless a bug is fixed. New public options get defaults. Before `1.0.0` a public enum may still grow.
 - Everything a model needs is learned from the training rows only and stored in `Model`. A saved model is data. Files from `v0.1.0` still open.
 - A size that a stranger controls is checked before memory is taken for it.
 - A speed claim needs a median measured against pandas or scikit-learn on the same machine.

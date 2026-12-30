@@ -1,0 +1,237 @@
+/// Columns made from the rows around a row: rolling sums, running sums, earlier values, ranks.
+///
+/// The order of the rows counts, so sort by time first. What looks ahead (`lead`, `group_value`) or at the row's own
+/// target tells a model what it cannot know later: split by time, and use `skip: 1` on a target.
+namespace redcell
+
+/// The rows that a sum looks at: `size` of them, up to and with the row itself.
+pub struct Window {
+    pub size: u64
+    /// With fewer numbers than this in the window there is no answer, except to `.Count`. 0 means `size`.
+    pub least: u64 = 0
+    /// How many of the latest rows to leave out. 1 leaves out the row itself.
+    pub skip: u64 = 0
+    /// Rows with other values in these columns have windows of their own.
+    pub by: Vec<str> = []
+}
+
+/// What is known about some numbers, in a form where two of them can be put together without taking anything away.
+@derive(Copy) priv struct Tally { n: f64, total: f64, mean: f64, squares: f64, least: f64, most: f64, first: f64, last: f64 }
+
+const NOTHING: Tally = Tally { n: 0.0, total: 0.0, mean: 0.0, squares: 0.0, least: 0.0, most: 0.0, first: 0.0, last: 0.0 }
+
+@inline priv fn tally_of(x: f64) -> Tally {
+    if x != x { return NOTHING }
+    Tally { n: 1.0, total: x, mean: x, squares: 0.0, least: x, most: x, first: x, last: x }
+}
+
+/// The numbers of `a`, then those of `b`.
+@inline priv fn joined(a: Tally, b: Tally) -> Tally {
+    if a.n == 0.0 { return b }
+    if b.n == 0.0 { return a }
+    let n = a.n + b.n
+    let gap = b.mean - a.mean
+    Tally {
+        n, total: a.total + b.total
+        mean: a.mean + gap * (b.n / n)
+        squares: a.squares + b.squares + gap * gap * (a.n * b.n / n)
+        least: std.f64.min(a.least, b.least), most: std.f64.max(a.most, b.most)
+        first: a.first, last: b.last
+    }
+}
+
+priv fn Tally.value(t: Tally, s: Sum) -> f64 {
+    if s == .Count { return t.n }
+    if s == .Total { return t.total }
+    if t.n == 0.0 { return std.f64.NAN }
+    match s {
+        .Deviation => if t.n < 2.0 { std.f64.NAN } else { std.f64.sqrt(t.squares / (t.n - 1.0)) }
+        .Least => t.least
+        .Most => t.most
+        .First => t.first
+        .Last => t.last
+        _ => t.mean
+    }
+}
+
+/// The rows of each group in their order, or all rows if there are no columns to tell them apart.
+priv fn rows_by(t: Table, by: [str]) -> Vec<Vec<u64>> fails { Error } {
+    if by.len() == 0 { return [[r for r in 0..t.rows]] }
+    grouped(t, columns_at(t, by)?)
+}
+
+/// Adds what `sum` says about the window that ends at each row, in a column such as `price mean 7`.
+/// Missing numbers are left out of it.
+pub fn Table.rolling(t: Table, name: str, sum: Sum, o: Window) -> Table fails { Error } {
+    if o.size == 0 { fail .BadOption { name: "size" } }
+    let least = if o.least == 0 { o.size } else { o.least }
+    if least > o.size { fail .BadOption { name: "least" } }
+    let v = needed_numbers(t.data(name)?, name)?
+    let out: Vec<f64> = Vec.filled(t.rows, std.f64.NAN)
+    for rows in rows_by(t, o.by)? {
+        let found = if sum == .Median || sum == .Distinct { sorted_windows([v[r] for r in rows], o.size, least, sum) }
+            else { tallied_windows([v[r] for r in rows], o.size, least, sum) }
+        for i in o.skip..std.num.max(rows.len(), o.skip) { out[rows[i]] = found[i - o.skip] }
+    }
+    let grown = t.clone()
+    add(mut grown, "$name ${sum.name()} ${o.size}", .Numbers(out))?
+    grown
+}
+
+/// Every window ends in one block of `size` rows and starts in that or the one before. So it is the end of one block
+/// and the start of the next, and both are found by adding rows only. Nothing is ever taken away again, which would
+/// leave rounding errors behind.
+priv fn tallied_windows(v: [f64], size: u64, least: u64, sum: Sum) -> Vec<f64> {
+    let n = v.len()
+    let ends: Vec<Tally> = Vec.filled(n, NOTHING)
+    for q in 0..n {
+        let i = n - 1 - q
+        let is_edge = i + 1 == n || i % size == size - 1
+        ends[i] = if is_edge { tally_of(v[i]) } else { joined(tally_of(v[i]), ends[i + 1]) }
+    }
+    let start = NOTHING
+    let out: Vec<f64> = []
+    for i in 0..n {
+        start = if i % size == 0 { tally_of(v[i]) } else { joined(start, tally_of(v[i])) }
+        // A window that fills its block is the start alone, and so is one that has nothing before it.
+        let found = if i % size == size - 1 || i < size { start } else { joined(ends[i + 1 - size], start) }
+        out.push(if found.n < least.to_f64() && sum != .Count { std.f64.NAN } else { found.value(sum) })
+    }
+    out
+}
+
+/// The numbers of the window are kept in order, for sums that need that.
+priv fn sorted_windows(v: [f64], size: u64, least: u64, sum: Sum) -> Vec<f64> {
+    let kept: Vec<f64> = []
+    let out: Vec<f64> = []
+    for i in 0..v.len() {
+        if v[i] == v[i] { kept.insert(std.slice.partition_point(kept, |x: f64| -> bool { x < v[i] }), v[i]) ?? {} }
+        if i >= size { if v[i - size] == v[i - size] {
+            let _ = kept.remove(std.slice.partition_point(kept, |x: f64| -> bool { x < v[i - size] })) ?? 0.0
+        } }
+        if kept.len() < least { out.push(std.f64.NAN) }
+        else if sum == .Median { out.push(quantile_sorted(kept, 0.5)) }
+        else {
+            let different: u64 = 0
+            for k in 0..kept.len() { if k == 0 || kept[k] != kept[k - 1] { different += 1 } }
+            out.push(different.to_f64())
+        }
+    }
+    out
+}
+
+/// Adds what `sum` says about all rows up to and with each one, in a column such as `price running sum`.
+/// `.Median` and `.Distinct` are not possible.
+pub fn Table.running(t: Table, name: str, sum: Sum, by: [str]) -> Table fails { Error } {
+    if sum == .Median || sum == .Distinct { fail .BadOption { name: "sum" } }
+    let v = needed_numbers(t.data(name)?, name)?
+    let out: Vec<f64> = Vec.filled(t.rows, std.f64.NAN)
+    for rows in rows_by(t, by)? {
+        let so_far = NOTHING
+        for r in rows {
+            so_far = joined(so_far, tally_of(v[r]))
+            out[r] = if so_far.n == 0.0 { std.f64.NAN } else { so_far.value(sum) }
+        }
+    }
+    let grown = t.clone()
+    add(mut grown, "$name running ${sum.name()}", .Numbers(out))?
+    grown
+}
+
+/// Adds a mean in which every step back counts `1 - alpha` times as much, in the column `NAME smooth`.
+/// A gap keeps the last answer, and the rows before it still grow older.
+pub fn Table.smooth(t: Table, name: str, alpha: f64, by: [str]) -> Table fails { Error } {
+    if !(alpha > 0.0 && alpha <= 1.0) { fail .BadOption { name: "alpha" } }
+    let v = needed_numbers(t.data(name)?, name)?
+    let out: Vec<f64> = Vec.filled(t.rows, std.f64.NAN)
+    for rows in rows_by(t, by)? {
+        let (middle, weight): (f64, f64) = (std.f64.NAN, 0.0)
+        for r in rows {
+            weight *= 1.0 - alpha
+            if v[r] == v[r] {
+                middle = if weight == 0.0 { v[r] } else { middle + (v[r] - middle) / (weight + 1.0) }
+                weight += 1.0
+            }
+            out[r] = middle
+        }
+    }
+    let grown = t.clone()
+    add(mut grown, "$name smooth", .Numbers(out))?
+    grown
+}
+
+/// For each row the one that lies `steps` before it in its group, or after it.
+priv fn neighbours(t: Table, steps: u64, by: [str], is_ahead: bool) -> Vec<Option<u64>> fails { Error } {
+    if steps == 0 { fail .BadOption { name: "steps" } }
+    let out: Vec<Option<u64>> = Vec.filled(t.rows, .None)
+    for rows in rows_by(t, by)? {
+        if steps >= rows.len() { continue }
+        for i in steps..rows.len() { if is_ahead { out[rows[i - steps]] = .Some(rows[i]) } else { out[rows[i]] = .Some(rows[i - steps]) } }
+    }
+    out
+}
+
+/// Adds the cell from `steps` rows before, in a column such as `price lag 1`.
+pub fn Table.lag(t: Table, name: str, steps: u64, by: [str]) -> Table fails { Error } {
+    let grown = t.clone()
+    add(mut grown, "$name lag $steps", pick(t.data(name)?, neighbours(t, steps, by, false)?))?
+    grown
+}
+
+/// Adds the cell from `steps` rows after. To predict it, not to predict from it.
+pub fn Table.lead(t: Table, name: str, steps: u64, by: [str]) -> Table fails { Error } {
+    let grown = t.clone()
+    add(mut grown, "$name lead $steps", pick(t.data(name)?, neighbours(t, steps, by, true)?))?
+    grown
+}
+
+/// Adds how much the number grew since `steps` rows before, in a column such as `price change 1`.
+pub fn Table.change(t: Table, name: str, steps: u64, by: [str]) -> Table fails { Error } {
+    let v = needed_numbers(t.data(name)?, name)?
+    let from = neighbours(t, steps, by, false)?
+    let grown = t.clone()
+    add(mut grown, "$name change $steps", .Numbers([if from[r] is .Some(q) { v[r] - v[q] } else { std.f64.NAN } for r in 0..t.rows]))?
+    grown
+}
+
+/// The same as a share of the earlier number: 0.05 is five percent more. Missing where that number is 0.
+pub fn Table.growth(t: Table, name: str, steps: u64, by: [str]) -> Table fails { Error } {
+    let v = needed_numbers(t.data(name)?, name)?
+    let from = neighbours(t, steps, by, false)?
+    let out: Vec<f64> = []
+    for r in 0..t.rows {
+        let before = if from[r] is .Some(q) { v[q] } else { std.f64.NAN }
+        out.push(if before == 0.0 { std.f64.NAN } else { v[r] / before - 1.0 })
+    }
+    let grown = t.clone()
+    add(mut grown, "$name growth $steps", .Numbers(out))?
+    grown
+}
+
+/// Adds the place of each number in its group from the lowest up, from 1, in the column `NAME rank`. Equal numbers
+/// share the mean of their places.
+pub fn Table.rank(t: Table, name: str, by: [str]) -> Table fails { Error } {
+    let v = needed_numbers(t.data(name)?, name)?
+    let out: Vec<f64> = Vec.filled(t.rows, std.f64.NAN)
+    for rows in rows_by(t, by)? {
+        let places = ranks([v[r] for r in rows])
+        for i in 0..rows.len() { out[rows[i]] = places[i] }
+    }
+    let grown = t.clone()
+    add(mut grown, "$name rank", .Numbers(out))?
+    grown
+}
+
+/// Adds what `sum` says about the whole group of each row, in a column such as `price mean by city`.
+pub fn Table.group_value(t: Table, name: str, sum: Sum, by: [str]) -> Table fails { Error } {
+    if by.len() == 0 { fail .BadOption { name: "by" } }
+    let g = group_rows(t, columns_at(t, by)?)
+    let d = t.data(name)?
+    let ids = ids_for(d, sum)
+    let found: Vec<f64> = []
+    if sums_at_once(d, g.of_row, g.first.len(), sum) is .Some(all) { found = all }
+    else { for rows in lists_of(g) { found.push(summed(d, ids, rows, sum, name)?) } }
+    let grown = t.clone()
+    add(mut grown, "$name ${sum.name()} by ${by[0]}", .Numbers([found[k] for k in g.of_row]))?
+    grown
+}

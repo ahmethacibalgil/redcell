@@ -1,0 +1,130 @@
+/// Numbers out of dates written as `2026-12-29`, with or without a time such as `T18:30:00` after them.
+namespace redcell
+
+/// One number about a date. A `Week` is that of ISO 8601, where Monday starts the week. `Days` counts from 1970-01-01,
+/// with the time as a fraction, so that it grows steadily. `Weekday` is 1 for Monday. `Weekend` and `MonthEnd` are 0 or 1.
+@derive(Copy, Eq, Show) pub enum DatePart { Year, Quarter, Month, Week, Day, YearDay, Weekday, Weekend, MonthEnd, Hour, Minute, Second, Days }
+
+pub fn DatePart.name(p: DatePart) -> str {
+    match p {
+        .Year => "year", .Quarter => "quarter", .Month => "month", .Week => "week", .Day => "day", .YearDay => "year day"
+        .Weekday => "weekday", .Weekend => "weekend", .MonthEnd => "month end"
+        .Hour => "hour", .Minute => "minute", .Second => "second", .Days => "days"
+    }
+}
+
+@derive(Copy) priv struct Moment { year: u64, month: u64, day: u64, hour: u64, minute: u64, second: u64 }
+
+/// A date with a time after it, up to a fraction of a second or a zone, which are left out.
+priv fn moment_of(text: str) -> Option<Moment> {
+    let s = text.trim()
+    let (year, month, day) = parse_date(s) ?? return .None
+    let parts: [u64; 3] = [0, 0, 0]
+    // Two digits each, after `T` or a space, then after colons.
+    for i in 0..3u64 {
+        let at = 11 + 3 * i
+        if s.len() < at + 2 {
+            // A time needs its minutes, and nothing may be left half written.
+            if i == 1 || (i > 0 && s.len() >= at) || (i == 0 && s.len() > 10) { return .None }
+            break
+        }
+        let (a, b) = (s.byte(at), s.byte(at + 1))
+        if a < '0' || a > '9' || b < '0' || b > '9' { return .None }
+        parts[i] = (a - '0').to_u64() * 10 + (b - '0').to_u64()
+        if i < 2 && s.len() > at + 2 && s.byte(at + 2) != ':' {
+            // Only a zone may follow the minutes.
+            if i == 0 || (s.byte(at + 2) != 'Z' && s.byte(at + 2) != '+' && s.byte(at + 2) != '-') { return .None }
+            break
+        }
+    }
+    if parts[0] > 23 || parts[1] > 59 || parts[2] > 59 { return .None }
+    .Some(Moment { year, month, day, hour: parts[0], minute: parts[1], second: parts[2] })
+}
+
+/// Days since 1970-01-01, which is day 0. Counts in years that start in March, so that a leap day comes last.
+priv fn day_number(y: u64, m: u64, d: u64) -> f64 {
+    let year = if m <= 2 { y - 1 } else { y }
+    let days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d
+    days.to_f64() - 719469.0
+}
+
+priv fn year_day(m: Moment) -> u64 {
+    let n = m.day
+    for k in 1..m.month { n += month_length(m.year, k) }
+    n
+}
+
+/// The week that holds this day's Thursday, counted in the Thursday's own year.
+priv fn iso_week(m: Moment) -> u64 {
+    let day = year_day(m) + 3
+    let from_monday = weekday(m.year, m.month, m.day) - 1
+    if day < from_monday + 1 { return iso_week(Moment { year: m.year - 1, month: 12, day: 31, ..m }) }
+    let thursday = day - from_monday
+    let length: u64 = if month_length(m.year, 2) == 29 { 366 } else { 365 }
+    if thursday > length { 1 } else { (thursday - 1) / 7 + 1 }
+}
+
+priv fn Moment.part(m: Moment, p: DatePart) -> f64 {
+    let n: u64 = match p {
+        .Year => m.year
+        .Quarter => (m.month - 1) / 3 + 1
+        .Month => m.month
+        .Week => iso_week(m)
+        .Day => m.day
+        .YearDay => year_day(m)
+        .Weekday => weekday(m.year, m.month, m.day)
+        .Weekend => if weekday(m.year, m.month, m.day) > 5 { 1 } else { 0 }
+        .MonthEnd => if m.day == month_length(m.year, m.month) { 1 } else { 0 }
+        .Hour => m.hour
+        .Minute => m.minute
+        .Second => m.second
+        .Days => return m.days()
+    }
+    n.to_f64()
+}
+
+priv fn Moment.days(m: Moment) -> f64 { day_number(m.year, m.month, m.day) + (m.hour * 3600 + m.minute * 60 + m.second).to_f64() / 86400.0 }
+
+priv fn moments(t: Table, name: str, misfit: Misfit) -> Vec<Option<Moment>> fails { Error } {
+    let .Texts(v) = t.data(name)? else { fail .WrongKind { name: name.clone(), needed: "text" } }
+    let out: Vec<Option<Moment>> = []
+    for i in 0..v.len() {
+        let found: Option<Moment> = match v[i] { .Some(s) => moment_of(s), .None => .None }
+        if found.is_none() && v[i].is_some() && misfit == .Refuse { fail .BadCell { name: name.clone(), row: i } }
+        out.push(found)
+    }
+    out
+}
+
+/// Adds a column for each part, such as `sold month`. Zones after a time are ignored.
+pub fn Table.dates(t: Table, name: str, parts: [DatePart], misfit: Misfit) -> Table fails { Error } {
+    let v = moments(t, name, misfit)?
+    let out = t.clone()
+    for p in parts { add(mut out, "$name ${p.name()}", .Numbers([if m is .Some(x) { x.part(p) } else { std.f64.NAN } for m in v]))? }
+    out
+}
+
+/// Adds the days from one date to another as the column `into`, below 0 if the second one is earlier.
+pub fn Table.days_between(t: Table, from: str, to: str, into: str, misfit: Misfit) -> Table fails { Error } {
+    let (a, b) = (moments(t, from, misfit)?, moments(t, to, misfit)?)
+    let out: Vec<f64> = []
+    for r in 0..t.rows {
+        let gap = std.f64.NAN
+        if a[r] is .Some(x) { if b[r] is .Some(y) { gap = y.days() - x.days() } }
+        out.push(gap)
+    }
+    let grown = t.clone()
+    add(mut grown, into, .Numbers(out))?
+    grown
+}
+
+/// Adds `NAME sin` and `NAME cos`, which place numbers that start over, such as hours with `period` 24, on a circle.
+/// So 23 and 0 are neighbours for a model.
+pub fn Table.circle(t: Table, name: str, period: f64) -> Table fails { Error } {
+    if !(period > 0.0 && std.f64.is_finite(period)) { fail .BadOption { name: "period" } }
+    let v = needed_numbers(t.data(name)?, name)?
+    let grown = t.clone()
+    add(mut grown, "$name sin", .Numbers([std.f64.sin(2.0 * std.f64.PI * (x / period)) for x in v]))?
+    add(mut grown, "$name cos", .Numbers([std.f64.cos(2.0 * std.f64.PI * (x / period)) for x in v]))?
+    grown
+}

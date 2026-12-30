@@ -1,0 +1,296 @@
+/// Is a difference more than chance? Tests that compare groups, with how large the difference is beside them.
+namespace redcell
+
+/// What a test found.
+@derive(Copy, Eq, Show) pub struct Finding {
+    /// The test's own number, such as t or chi-square.
+    pub value: f64
+    /// How often chance alone would give a difference at least this large. Below 0.05 is usually called clear.
+    /// It does not say how large or important the difference is.
+    pub p: f64
+    /// How large the difference is, in the measure that the test names.
+    pub effect: f64
+    /// The degrees of freedom, or 0 if the test has none. For `anova` those between the groups.
+    pub freedom: f64
+}
+
+/// The logarithm of the gamma function above 0, by Lanczos' method.
+priv fn ln_gamma(x: f64) -> f64 {
+    let parts: [f64; 8] = [676.5203681218851, -1259.1392167224028, 771.3234287776531, -176.6150291621406, 12.507343278686905, -0.13857109526572012, 9.984369578019572e-6, 1.5056327351493116e-7]
+    if x < 0.5 { return std.f64.ln(std.f64.PI / std.f64.sin(std.f64.PI * x)) - ln_gamma(1.0 - x) }
+    let y = x - 1.0
+    let sum: f64 = 0.9999999999998099
+    for i in 0..8u64 { sum += parts[i] / (y + (i + 1).to_f64()) }
+    let t = y + 7.5
+    0.9189385332046728 + (y + 0.5) * std.f64.ln(t) - t + std.f64.ln(sum)
+}
+
+/// The share of the beta distribution with `a` and `b` below `x`, by its continued fraction.
+priv fn beta_share(x: f64, a: f64, b: f64) -> f64 {
+    if x != x { return x }
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    // The fraction is quick on this side only.
+    if x > (a + 1.0) / (a + b + 2.0) { return 1.0 - beta_share(1.0 - x, b, a) }
+    let front = std.f64.exp(ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b) + a * std.f64.ln(x) + b * std.f64.log1p(-x)) / a
+    let tiny = 1e-300
+    let c: f64 = 1.0
+    let d = 1.0 - (a + b) * x / (a + 1.0)
+    d = 1.0 / (if std.f64.abs(d) < tiny { tiny } else { d })
+    let f = d
+    for i in 1..100000u64 {
+        let m = i.to_f64()
+        for term in [m * (b - m) * x / ((a + 2.0 * m - 1.0) * (a + 2.0 * m)), -(a + m) * (a + b + m) * x / ((a + 2.0 * m) * (a + 2.0 * m + 1.0))] {
+            d = 1.0 + term * d
+            d = 1.0 / (if std.f64.abs(d) < tiny { tiny } else { d })
+            c = 1.0 + term / c
+            if std.f64.abs(c) < tiny { c = tiny }
+            f *= c * d
+        }
+        if std.f64.abs(c * d - 1.0) < 1e-15 { break }
+    }
+    front * f
+}
+
+/// The share of the gamma distribution with shape `a` above `x`.
+priv fn gamma_above(x: f64, a: f64) -> f64 {
+    if x != x { return x }
+    if x <= 0.0 { return 1.0 }
+    if std.f64.is_infinite(x) { return 0.0 }
+    let front = std.f64.exp(a * std.f64.ln(x) - x - ln_gamma(a))
+    if x < a + 1.0 {
+        let (term, sum, k): (f64, f64, f64) = (1.0 / a, 1.0 / a, a)
+        for _ in 0..100000u64 {
+            k += 1.0
+            term *= x / k
+            sum += term
+            if term < sum * 1e-16 { break }
+        }
+        return 1.0 - front * sum
+    }
+    let b = x + 1.0 - a
+    let c: f64 = 1e300
+    let d = 1.0 / b
+    let f = d
+    for i in 1..100000u64 {
+        let k = i.to_f64()
+        let term = -k * (k - a)
+        b += 2.0
+        d = 1.0 / (term * d + b)
+        c = b + term / c
+        f *= c * d
+        if std.f64.abs(c * d - 1.0) < 1e-15 { break }
+    }
+    front * f
+}
+
+/// How often a t with this freedom lies at least this far from 0, on either side.
+priv fn t_beyond(t: f64, freedom: f64) -> f64 {
+    if std.f64.is_infinite(t) { 0.0 } else { beta_share(freedom / (freedom + t * t), freedom / 2.0, 0.5) }
+}
+
+/// The t beyond which this share lies, both sides together.
+priv fn t_limit(share: f64, freedom: f64) -> f64 {
+    let (low, high): (f64, f64) = (0.0, 1.0)
+    while t_beyond(high, freedom) > share && high < 1e300 { high *= 2.0 }
+    for _ in 0..200u64 {
+        let middle = (low + high) / 2.0
+        if middle == low || middle == high { break }
+        if t_beyond(middle, freedom) > share { low = middle } else { high = middle }
+    }
+    high
+}
+
+priv fn normal_beyond(z: f64) -> f64 { std.f64.erfc(std.f64.abs(z) / std.f64.sqrt(2.0)) }
+
+/// Numbers to test: all present and finite, and at least `least` of them.
+priv fn testable(v: [f64], least: u64) -> Vec<f64> fails { Error } {
+    for i in 0..v.len() { if std.f64.is_infinite(v[i]) { fail .NonFinite { row: i } } }
+    let out = present(v)
+    if out.len() < least { fail .Empty }
+    out
+}
+
+/// The standard error of the difference of two means, and the degrees of freedom it has, by Welch.
+priv fn welch_error(a: [f64], b: [f64]) -> (f64, f64) {
+    let (na, nb) = (a.len().to_f64(), b.len().to_f64())
+    let (sa, sb) = (variance(a) / na, variance(b) / nb)
+    (std.f64.sqrt(sa + sb), (sa + sb) * (sa + sb) / (sa * sa / (na - 1.0) + sb * sb / (nb - 1.0)))
+}
+
+/// Do two groups have different means? They may vary by different amounts. The value is t, above 0 if `a` has the
+/// higher mean, and the effect is Cohen's d: 0.2 is small, 0.8 is large.
+pub fn welch(a: [f64], b: [f64]) -> Finding fails { Error } {
+    let (x, y) = (testable(a, 2)?, testable(b, 2)?)
+    let gap = mean(x) - mean(y)
+    let (error, freedom) = welch_error(x, y)
+    let (nx, ny) = (x.len().to_f64(), y.len().to_f64())
+    let pooled = std.f64.sqrt((variance(x) * (nx - 1.0) + variance(y) * (ny - 1.0)) / (nx + ny - 2.0))
+    // Without any spread either nothing differs or everything does.
+    if error == 0.0 { return if gap == 0.0 { Finding { value: 0.0, p: 1.0, effect: 0.0, freedom: nx + ny - 2.0 } } else { Finding { value: gap * std.f64.INFINITY, p: 0.0, effect: gap * std.f64.INFINITY, freedom: nx + ny - 2.0 } } }
+    Finding { value: gap / error, p: t_beyond(gap / error, freedom), effect: gap / pooled, freedom }
+}
+
+/// Where the mean lies that these numbers were drawn around, with this certainty, such as 0.95.
+pub fn mean_range(v: [f64], sure: f64) -> (f64, f64) fails { Error } {
+    if !(sure > 0.0 && sure < 1.0) { fail .BadOption { name: "sure" } }
+    let x = testable(v, 2)?
+    let reach = t_limit(1.0 - sure, (x.len() - 1).to_f64()) * deviation(x) / std.f64.sqrt(x.len().to_f64())
+    (mean(x) - reach, mean(x) + reach)
+}
+
+/// The same for the mean of `a` less the mean of `b`.
+pub fn difference_range(a: [f64], b: [f64], sure: f64) -> (f64, f64) fails { Error } {
+    if !(sure > 0.0 && sure < 1.0) { fail .BadOption { name: "sure" } }
+    let (x, y) = (testable(a, 2)?, testable(b, 2)?)
+    let gap = mean(x) - mean(y)
+    let (error, freedom) = welch_error(x, y)
+    if error == 0.0 { return (gap, gap) }
+    let reach = t_limit(1.0 - sure, freedom) * error
+    (gap - reach, gap + reach)
+}
+
+/// Does one group tend to have higher numbers? It only looks at their order, so outliers matter little. The value is
+/// U, the pairs in which `a` is higher. The effect runs from -1 (`b` always higher) to 1 (`a` always higher).
+pub fn mann_whitney(a: [f64], b: [f64]) -> Finding fails { Error } {
+    let (x, y) = (testable(a, 1)?, testable(b, 1)?)
+    let (nx, ny) = (x.len().to_f64(), y.len().to_f64())
+    let all = x.clone()
+    all.append_copy(y)
+    let places = ranks(all)
+    let sum: f64 = 0.0
+    for i in 0..x.len() { sum += places[i] }
+    let u = sum - nx * (nx + 1.0) / 2.0
+    let effect = 2.0 * u / (nx * ny) - 1.0
+    // Equal numbers leave fewer ways to differ.
+    let ties: f64 = 0.0
+    let in_order = sorted(all)
+    let i: u64 = 0
+    while i < in_order.len() {
+        let j = i
+        while j < in_order.len() && in_order[j] == in_order[i] { j += 1 }
+        let k = (j - i).to_f64()
+        ties += k * k * k - k
+        i = j
+    }
+    let high = std.f64.max(u, nx * ny - u)
+    if ties == 0.0 && std.num.min(x.len(), y.len()) <= 8 && all.len() <= 58 { return Finding { value: u, p: std.f64.min(1.0, 2.0 * pairs_beyond(high.to_u64(), x.len(), y.len())), effect, freedom: 0.0 } }
+    let n = nx + ny
+    let spread_of = std.f64.sqrt(nx * ny / 12.0 * (n + 1.0 - ties / (n * (n - 1.0))))
+    if spread_of == 0.0 { return Finding { value: u, p: 1.0, effect, freedom: 0.0 } }
+    Finding { value: u, p: std.f64.min(1.0, normal_beyond(std.f64.max(0.0, high - nx * ny / 2.0 - 0.5) / spread_of)), effect, freedom: 0.0 }
+}
+
+/// How often chance puts at least `u` pairs in one direction, by counting all orders of `m` and `n` numbers.
+priv fn pairs_beyond(u: u64, m: u64, n: u64) -> f64 {
+    let size = m * n
+    // The ways to get each number of pairs are the factors of a known product, term by term.
+    let ways: Vec<f64> = Vec.filled(size + 1, 0.0)
+    ways[0] = 1.0
+    for i in 1..m + 1 {
+        for q in n + i..size + 1 { ways[size + n + i - q] -= ways[size - q] }
+        for k in i..size + 1 { ways[k] += ways[k - i] }
+    }
+    let (above, all): (f64, f64) = (0.0, 0.0)
+    for k in 0..size + 1 {
+        all += ways[k]
+        if k >= u { above += ways[k] }
+    }
+    above / all
+}
+
+/// Do two columns of texts, flags or numbers with few values go together? The value is chi-square, without Yates'
+/// correction, and the effect is Cramer's V from 0 (nothing in common) to 1. Rows with a gap in either are left out.
+/// Doubtful if most combinations have fewer than 5 rows.
+pub fn chi_square(t: Table, a: str, b: str) -> Finding fails { Error } {
+    let known = t.select([a.clone(), b.clone()])?.drop_missing([])?
+    if known.rows == 0 { fail .Empty }
+    let (x, y) = (group_rows(known, [0]), group_rows(known, [1]))
+    let (rows, cols) = (x.first.len(), y.first.len())
+    if rows < 2 || cols < 2 { fail .OneClass }
+    if rows > MOST_NUMBERS / cols { fail .TooLarge { most: MOST_NUMBERS } }
+    let counts: Vec<f64> = Vec.filled(rows * cols, 0.0)
+    let (across, down): (Vec<f64>, Vec<f64>) = (Vec.filled(rows, 0.0), Vec.filled(cols, 0.0))
+    for r in 0..known.rows {
+        counts[x.of_row[r] * cols + y.of_row[r]] += 1.0
+        across[x.of_row[r]] += 1.0
+        down[y.of_row[r]] += 1.0
+    }
+    let n = known.rows.to_f64()
+    let total: f64 = 0.0
+    for i in 0..rows { for j in 0..cols {
+        let wanted = across[i] * down[j] / n
+        total += (counts[i * cols + j] - wanted) * (counts[i * cols + j] - wanted) / wanted
+    } }
+    let freedom = ((rows - 1) * (cols - 1)).to_f64()
+    Finding { value: total, p: gamma_above(total / 2.0, freedom / 2.0), effect: std.f64.sqrt(total / (n * (std.num.min(rows, cols) - 1).to_f64())), freedom }
+}
+
+/// Do several groups have different means? The value is F, and the effect is eta squared: the share of all variation
+/// that lies between the groups. Rows with a gap in either column are left out.
+pub fn anova(t: Table, name: str, by: str) -> Finding fails { Error } {
+    let known = t.select([by.clone(), name.clone()])?.drop_missing([])?
+    let v = testable(needed_numbers(known.data(name)?, name)?, 1)?
+    let groups = grouped(known, [0])
+    if groups.len() < 2 { fail .OneClass }
+    if v.len() <= groups.len() { fail .Empty }
+    let middle = mean(v)
+    let (between_groups, within): (f64, f64) = (0.0, 0.0)
+    for rows in groups {
+        let own = [v[r] for r in rows]
+        let m = mean(own)
+        between_groups += own.len().to_f64() * (m - middle) * (m - middle)
+        for x in own { within += (x - m) * (x - m) }
+    }
+    let (d1, d2) = ((groups.len() - 1).to_f64(), (v.len() - groups.len()).to_f64())
+    if between_groups + within == 0.0 { return Finding { value: 0.0, p: 1.0, effect: 0.0, freedom: d1 } }
+    let f = (between_groups / d1) / (within / d2)
+    Finding { value: f, p: if within == 0.0 { 0.0 } else { beta_share(d2 / (d2 + d1 * f), d2 / 2.0, d1 / 2.0) }, effect: between_groups / (between_groups + within), freedom: d1 }
+}
+
+/// Do two groups spread their numbers differently in any way? The value and the effect are the largest gap between
+/// the shares of both groups that lie below the same number, from 0 to 1.
+pub fn kolmogorov(a: [f64], b: [f64]) -> Finding fails { Error } {
+    let (x, y) = (sorted(testable(a, 1)?), sorted(testable(b, 1)?))
+    let gap = largest_gap(x, y)
+    Finding { value: gap, p: gap_beyond(gap, x.len(), y.len()), effect: gap, freedom: 0.0 }
+}
+
+priv fn largest_gap(x: [f64], y: [f64]) -> f64 {
+    let (i, j) = (0u64, 0u64)
+    let gap: f64 = 0.0
+    while i < x.len() && j < y.len() {
+        let at = std.f64.min(x[i], y[j])
+        while i < x.len() && x[i] <= at { i += 1 }
+        while j < y.len() && y[j] <= at { j += 1 }
+        gap = std.f64.max(gap, std.f64.abs(i.to_f64() / x.len().to_f64() - j.to_f64() / y.len().to_f64()))
+    }
+    gap
+}
+
+/// How often chance gives two groups of these sizes a gap at least this large. Counted exactly for small groups, by
+/// Kolmogorov's limit for large ones.
+priv fn gap_beyond(gap: f64, m: u64, n: u64) -> f64 {
+    if gap <= 0.0 { return 1.0 }
+    let (md, nd) = (m.to_f64(), n.to_f64())
+    if md * nd <= 4000000.0 {
+        // Each order of all numbers is a path through a grid. Those that stay close to the diagonal are counted.
+        let limit = (0.5 + std.f64.floor(gap * md * nd - 1e-7)) / (md * nd)
+        let inside: Vec<f64> = [if j.to_f64() / nd > limit { 0.0 } else { 1.0 } for j in 0..n + 1]
+        for i in 1..m + 1 {
+            let (at, part) = (i.to_f64() / md, i.to_f64() / (i.to_f64() + nd))
+            inside[0] = if at > limit { 0.0 } else { part * inside[0] }
+            for j in 1..n + 1 { inside[j] = if std.f64.abs(at - j.to_f64() / nd) > limit { 0.0 } else { part * inside[j] + inside[j - 1] } }
+        }
+        return std.f64.clamp(1.0 - inside[n], 0.0, 1.0)
+    }
+    let root = std.f64.sqrt(md * nd / (md + nd))
+    let z = (root + 0.12 + 0.11 / root) * gap
+    if z < 0.2 { return 1.0 }
+    let (sum, sign): (f64, f64) = (0.0, 1.0)
+    for k in 1..101u64 {
+        sum += sign * std.f64.exp(-2.0 * (k * k).to_f64() * z * z)
+        sign = -sign
+    }
+    std.f64.clamp(2.0 * sum, 0.0, 1.0)
+}

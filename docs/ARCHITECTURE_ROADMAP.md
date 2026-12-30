@@ -31,3 +31,17 @@ One package, pure Blood, no network, no foreign code. Python is only used in `to
 5. **Search**: folds by group and time, tuning by halving, a contest of learners with a leaderboard.
 6. **Explaining**: importance, partial dependence, drift with a page.
 7. **Proof**: comparison with Python, fuzzing, documents.
+
+All seven waves are done.
+
+## Decided against, and why
+
+- **Columns shared between tables.** `Shared<T>` has to be handed back by hand, so every table would become a value that the caller must close. A call that adds a column copies the table instead. `join_here` avoids the copy where it matters most: on a million rows the copying `join` is slower than pandas, which shares columns, and `join_here` is faster.
+- **Its own threads.** The caller provides them. Every call with threads ends in `_wide` and gives the same result as the one without, because work is cut into parts whose size does not depend on the number of cores.
+- **Reading pickle or joblib files.** Opening them can run code.
+
+## Next
+
+- `join_wide` and copies on all cores.
+- Forests on binned features.
+- `partial` for two columns at once.

@@ -15,7 +15,7 @@ Data science in [Blood](https://github.com/anomalyco/blood), from a messy CSV fi
 | 7. Save | models as plain JSON that runs no code when opened, and that know when new rows no longer look like the old ones |
 
 > [!WARNING]
-> **Early version (`v0.1.0`).** Any version before `1.0.0` may change the API. Tested with Blood 0.0.26 on macOS arm64 and on Linux x86_64 and arm64.
+> **Early version (`v0.2.0`).** Any version before `1.0.0` may change the API. Tested with Blood 0.0.26 on macOS arm64 and on Linux x86_64 and arm64.
 
 ## The report
 
@@ -30,7 +30,7 @@ Each is one HTML file that loads nothing from the network. **It contains the row
 ## Install
 
 ```sh
-blood pkg add github:ahmethacibalgil/redcell@v0.1.0 --name redcell --path core --caps .Fs,.Scheduler
+blood pkg add github:ahmethacibalgil/redcell@v0.2.0 --name redcell --path core --caps .Fs,.Scheduler
 ```
 
 Your own `package.blood` has to allow both too: `caps: [.Fs, .Scheduler, .Stdio]`. `.Fs` is for the functions that read and write files, `.Scheduler` for the calls that end in `_wide`. Nothing in the package opens the network.
@@ -153,7 +153,7 @@ Different on purpose:
 
 ## How it is tested
 
-Results are compared with pandas 3.1.2 and scikit-learn 1.10.0 on small tables: summaries, correlations, fills, groups, joins, pivots, sorting, all models but the forest, and all scores. A forest depends on chance, so it only has to score as well as scikit-learn's. The scripts in `tools/` made the expected values. Other tests feed random text through CSV and damaged files to `open_model`, also under Blood's fuzzer. `core/adversarial_tests.blood` puts script and markup into every title, name and cell, and checks that no page gains a tag.
+Results are compared with pandas 3.1.2 and scikit-learn 1.10.0 on small tables: summaries, correlations, fills, groups, joins, pivots, sorting, windows, recipe steps, tests of groups, all models but the forests, clusters, main axes, calibration, folds, and all scores. A forest depends on chance, so it only has to score as well as scikit-learn's. `credit` is checked against Shapley values added up over every order. The scripts in `tools/` made the expected values. Other tests feed random text through CSV and damaged files to `open_model`, also under Blood's fuzzer. `core/adversarial_tests.blood` puts script and markup into every title, name and cell, and checks that no page gains a tag.
 
 ## Speed
 

@@ -2,7 +2,7 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Before `1.0.0` any version may break compatibility.
 
-## [Unreleased]
+## [0.2.0] - unreleased
 
 ### Added
 - `choose` finds columns without use: constant, repeated, too alike, or no help to a model.

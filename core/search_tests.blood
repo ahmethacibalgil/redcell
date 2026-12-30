@@ -24,25 +24,32 @@ test "every fold tests other rows and learns from none of them" {
     assert odd == ""
 }
 
-test "the best way comes first, on one core and on many" {
+/// What is wrong with a search, or nothing.
+priv fn search_flaws(s: Search) -> str needs { std.tasks.Tasks } fails { Error } {
     let t = many_homes(1200, 41)?
     let base = Training { target: "sold", learner: .Binned { rounds: 15 }, features: ["size", "age", "town"] }
     let ways = vary(base, 7, 1)
     // One that cannot learn from this table at all.
     ways.push(Training { learner: .Line {}, ..base.clone() })
     let odd = ""
-    for s in [Search { folds: Folds { count: 3 }, metric: .Surprise }, Search { folds: Folds { count: 3 }, is_halving: true }] {
-        let b = tune(t, ways, s)?
-        for i in 1..b.trials.len() { if !b.trials[i].scores.is_empty() && b.trials[i].rows == b.trials[i - 1].rows && b.trials[i].score > b.trials[i - 1].score { odd.push("order $i ") } }
-        if b.trials.len() != 8 || !b.trials[7].scores.is_empty() || b.trials[0].rows != 1200 { odd.push("trials ") }
-        if s.is_halving && b.trials[6].rows == 1200 { odd.push("halving ") }
-        let wide = provide { std.tasks.PoolTasks } { tune_wide(t, ways, s)? }
-        if wide.table()?.csv() != b.table()?.csv() { odd.push("wide ") }
-        // The score is that of a plain cross-check.
-        let own = cross_check_by(t, b.trials[0].way, s.folds)?
-        if s.metric == .Usual && own != b.trials[0].scores { odd.push("score ") }
-    }
-    assert odd == ""
+    let b = tune(t, ways, s)?
+    for i in 1..b.trials.len() { if !b.trials[i].scores.is_empty() && b.trials[i].rows == b.trials[i - 1].rows && b.trials[i].score > b.trials[i - 1].score { odd.push("order $i ") } }
+    if b.trials.len() != 8 || !b.trials[7].scores.is_empty() || b.trials[0].rows != 1200 { odd.push("trials ") }
+    if s.is_halving && b.trials[6].rows == 1200 { odd.push("halving ") }
+    let wide = tune_wide(t, ways, s)?
+    if wide.table()?.csv() != b.table()?.csv() { odd.push("wide ") }
+    // The score is that of a plain cross-check.
+    let own = cross_check_by(t, b.trials[0].way, s.folds)?
+    if s.metric == .Usual && own != b.trials[0].scores { odd.push("score ") }
+    odd
+}
+
+test "the best way comes first, on one core and on many" {
+    assert provide { std.tasks.PoolTasks } { search_flaws(Search { folds: Folds { count: 3 }, metric: .Surprise })? } == ""
+}
+
+test "the best way comes first when half of them go each time" {
+    assert provide { std.tasks.PoolTasks } { search_flaws(Search { folds: Folds { count: 3 }, is_halving: true })? } == ""
 }
 
 test "automl finds a model that does well on unseen rows" {

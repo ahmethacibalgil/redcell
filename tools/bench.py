@@ -25,6 +25,8 @@ lap("melt", lambda: t.melt(["city", "label"]))
 lap("correlations", lambda: t.corr(numeric_only=True))
 lap("ranked correlations", lambda: t.corr("spearman", numeric_only=True))
 lap("write", lambda: t.to_csv())
+lap("write binary", lambda: t.to_pickle("bench.pkl"))
+lap("read binary", lambda: pd.read_pickle("bench.pkl"))
 X = ["a", "b", "c", "city"]
 def model(m): return make_pipeline(make_column_transformer((StandardScaler(), X[:3]), (OneHotEncoder(), ["city"])), m)
 lap("ridge", lambda: make_pipeline(make_column_transformer((StandardScaler(), ["b", "c"]), (OneHotEncoder(), ["city"])), Ridge()).fit(t[X], t.a))

@@ -5,13 +5,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Bef
 ## [Unreleased]
 
 ### Added
+- `write_table` and `read_table`: a table file that keeps kinds and numbers exactly and opens many times faster than CSV.
 - `read_csv_wide` and `parse_csv_wide`: reading on all cores.
 - `csv_with` and `write_csv_with`: another delimiter, and texts that cannot run as formulas.
 - `open_model_with` and `read_model_with`: a limit on the size of a model file, 256 MB by default.
 - `TooLarge` for matrices, joins and pivots that would not fit in memory.
 
 ### Changed
-- Reading, summaries, sorting, grouping, repeats, logistic regression and class trees are faster. See the README.
+- Nearly everything is faster, from reading to the answers of a forest. See the README.
 - Nearest neighbors are found with a tree instead of a look at every row.
 - Means keep small numbers beside large ones, so results can differ from `0.1.0` in the last digits.
 - A feature without a single value is left out when `features` is empty, and `cross_check` leaves out rows without an answer.

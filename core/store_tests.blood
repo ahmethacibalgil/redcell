@@ -1,0 +1,76 @@
+namespace redcell
+
+test "a table comes back from its bytes as it was" (seed: u64, mut tape: std.Tape) {
+    let t = drawn_table(mut tape)?
+    let odd = ""
+    for is_packed in [false, true] {
+        let bytes = t.to_bytes(TableWriter { is_packed })
+        let back = open_table(bytes, TableReader {})?
+        if back.names() != t.names() || back.rows != t.rows || back.csv() != t.csv() { odd.push("cells ") }
+        for i in 0..t.columns.len() { if back.columns[i].data.kind() != t.columns[i].data.kind() { odd.push("kind ") } }
+        if back.to_bytes(TableWriter { is_packed }) != bytes { odd.push("bytes ") }
+        // One changed byte anywhere is noticed.
+        let at = tape.pick(bytes.len())
+        bytes[at] = bytes[at] ^ (1 + tape.pick(255)).to_u8()
+        if (try open_table(bytes, TableReader {})).is_ok() { odd.push("change at $at ") }
+        bytes.truncate(at)
+        if (try open_table(bytes, TableReader {})).err() != .Some(.BadTable) { odd.push("cut at $at ") }
+    }
+    assert odd == ""
+}
+
+/// A body with a right checksum, as a stranger can make one too.
+priv fn enveloped(body: [u8], packing: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(MARK)
+    out.push_byte(packing)
+    out.push_u64_le(body.len())
+    out.push_u64_le(std.hash.xxh64(body, 0))
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+test "any body gives a table or an error" (seed: u64, mut tape: std.Tape) {
+    let bytes = drawn_table(mut tape)?.to_bytes(TableWriter {})
+    let body = bytes[HEAD_BYTES..].to_vec()
+    for _ in 0..1 + tape.pick(4) { body[tape.pick(body.len())] = tape.pick(256).to_u8() }
+    let small = TableReader { max_bytes: 100000, max_cells: 5000 }
+    let _ = try open_table(enveloped(body, 0), small)
+    let _ = try open_table(enveloped(body, 1), small)
+    assert (try open_table(body, small)).is_err()
+}
+
+test "a table file cannot ask for more than it holds" {
+    let odd = ""
+    // Rows and columns that are not there.
+    for sizes in [(std.u64.MAX, 1u64), (1u64, std.u64.MAX), (1000000u64, 1000000u64), (5u64, 0u64)] {
+        let body = std.bytes.Bytes.new()
+        body.push_u64_le(sizes.0)
+        body.push_u64_le(sizes.1)
+        for _ in 0..40u64 { body.push_byte(0) }
+        if (try open_table(enveloped(body.view_of(), 0), TableReader {})).err() != .Some(.BadTable) { odd.push("${sizes.0} ") }
+    }
+    // One long text in many rows.
+    let t = Table.new()
+    t.put("a", .Texts([.Some("x".repeat(100000)) for _ in 0..200u64]))?
+    let bytes = t.to_bytes(TableWriter {})
+    assert odd == "" && bytes.len() < 110000
+    assert (try open_table(bytes, TableReader { max_bytes: 1000000 })).err() == .Some(.TooLarge { most: 1000000 })
+    assert (try open_table(bytes, TableReader { max_bytes: 1000 })).err() == .Some(.TooLarge { most: 1000 })
+    assert (try open_table(bytes, TableReader { max_cells: 100 })).err() == .Some(.TooLarge { most: 100 })
+    // Zeros pack very well.
+    let zeros = Table.new()
+    zeros.put("a", .Numbers([0.0 for _ in 0..100000u64]))?
+    let packed = zeros.to_bytes(TableWriter { is_packed: true })
+    assert packed.len() < 2000 && (try open_table(packed, TableReader { max_bytes: 100000 })).err() == .Some(.TooLarge { most: 100000 })
+}
+
+test "a table goes to a file and back" {
+    provide { std.sys.MemFs } {
+        let t = parse_csv(std.bytes.of_str("a,b,c\n1,x,true\n,,\n0.1,é,false\n"), CsvReader {})?
+        write_table(t, "t.rcell", TableWriter {})?
+        let same = read_table("t.rcell", TableReader {})?.csv() == t.csv()
+        let refused = try { read_table("t.rcell", TableReader { max_bytes: 10 })?; false } catch { Error.TooLarge { .. } => true, _ => ? }
+        assert same && refused
+    }
+}

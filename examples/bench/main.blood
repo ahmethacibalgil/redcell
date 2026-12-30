@@ -30,6 +30,10 @@ pub fn main() -> u8 fails { redcell.Error, std.sys.IoError } {
         start = lap("ranked correlations", start)?
         let _ = t.csv()
         start = lap("write", start)?
+        redcell.write_table(t, "bench.rcell", redcell.TableWriter {})?
+        start = lap("write binary", start)?
+        let _ = redcell.read_table("bench.rcell", redcell.TableReader {})?
+        start = lap("read binary", start)?
         let _ = redcell.train(t, redcell.Training { target: "a", features: ["b", "c", "city"], learner: .Line {} })?
         start = lap("ridge", start)?
         let _ = redcell.train(t, redcell.Training { target: "label", learner: .Logistic {} })?

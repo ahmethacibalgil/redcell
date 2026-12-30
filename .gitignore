@@ -10,3 +10,5 @@ model.json
 bench.csv
 prices.html
 /bench
+bench.rcell
+bench.pkl

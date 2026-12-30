@@ -7,9 +7,13 @@
 - Column names are plain texts. A wrong one fails with `.NoColumn { name }`.
 - Give `train` and `predict` raw tables. The model scales them, fills gaps and splits categories itself.
 - Split before you train. Fill gaps with `Table.fill` only if the fill does not use the test rows.
-- An amount as target needs `.Line`, a class needs `.Logistic`. The other learners do both. For classes written as numbers, set `is_class: true`.
+- An amount as target needs `.Line`, `.Lasso`, `.Huber` or `.Quantile`, a class needs `.Logistic`. The other learners do both. For classes written as numbers, set `is_class: true`.
 - `Model.exam` makes the report for classes, `Model.amount_exam` the one for amounts. Both put the tested rows into the page.
-- `train_wide` needs `std.tasks.Tasks`: `provide { std.tasks.PoolTasks }` and the `.Scheduler` capability.
+- Every call that ends in `_wide` needs `std.tasks.Tasks` and gives the same result as the one without: `provide { std.tasks.PoolTasks }` and the `.Scheduler` capability.
+
+- To choose columns or options, use training rows only: `t.choose`, `tune`, `automl`, with `Folds { group }` or `Folds { time }` if rows belong together or follow each other.
+- `lead`, `group_value` and a window without `skip: 1` on the target tell a model what it cannot know later.
+- `python3 tools/bench.py` and `examples/bench` time the same steps in Python and here. No speed claim without both.
 
 Before you call a change done:
 

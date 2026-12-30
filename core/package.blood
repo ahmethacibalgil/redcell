@@ -1,7 +1,6 @@
 /// `redcell`: look at data, clean it, draw it, train a model on it and question what the model says.
 ///
-/// `.Fs` is for `read_csv`, `write_csv`, `read_model` and `write_model`, `.Scheduler` for `train_wide`. All else
-/// needs no access.
+/// `.Fs` is for what reads and writes files, `.Scheduler` for the calls that end in `_wide`. All else needs no access.
 Package {
     name: "redcell"
     version: "0.1.0"

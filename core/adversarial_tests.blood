@@ -132,3 +132,61 @@ test "a long column name is not written once per mark" {
         assert text.len() < 2000000
     }
 }
+
+test "a guarded file holds no formulas" {
+    let risky = ["=1+1", "+1", "-1", "@SUM(A1)", "\t=1", "\r=1", "  =cmd()", "=\"a\"&\"b\""]
+    let t = Table.new()
+    t.put("=name", .Texts([.Some(s.clone()) for s in risky]))?
+    t.put("n", .Numbers([-1.5 for _ in risky]))?
+    let back = parse_csv(std.bytes.of_str(t.csv_with(CsvWriter { is_guarded: true })?), CsvReader { texts: ["'=name"] })?
+    for i in 0..risky.len() { assert back.cell("'=name", i)? == .Text("'${risky[i]}") && back.cell("n", i)? == .Number(-1.5) }
+    // Without the guard every text comes back as it was, and harmless texts are left alone with it.
+    assert parse_csv(std.bytes.of_str(t.csv()), CsvReader { texts: ["=name"] })?.cell("=name", 0)? == .Text("=1+1")
+    let plain_table = Table.new()
+    plain_table.put("a", .Texts([.Some("a=b"), .None, .Some("Oba"), .Some("é-1")]))?
+    assert plain_table.csv_with(CsvWriter { is_guarded: true })? == plain_table.csv()
+    assert plain_table.csv_with(CsvWriter { delimiter: ';' })? == plain_table.csv()
+    assert (try plain_table.csv_with(CsvWriter { delimiter: '"' })).err() is .Some(.BadOption { .. })
+}
+
+test "a model file over the limit is refused, and so is one that is only brackets" {
+    assert (try open_model_with("{}   ", ModelReader { max_bytes: 4 })).err() == .Some(.TooLarge { most: 4 })
+    for deep in ["[".repeat(200000), "{\"model\":".repeat(100000), "{\"redcell\":1,\"model\":${"[".repeat(100000)}"] { assert (try open_model(deep)).err() == .Some(.BadModel) }
+}
+
+test "the size of a model file is looked at before it is read" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("m.json", " ".repeat(100))?
+        let said = try { read_model_with("m.json", ModelReader { max_bytes: 99 })?; "opened" } catch { Error.TooLarge { most } => "over $most", _ => ? }
+        assert said == "over 99"
+    }
+}
+
+test "small inputs cannot ask for huge results" {
+    let n: u64 = 20000
+    let t = Table.new()
+    t.put("id", .Texts([.Some("name $i") for i in 0..n]))?
+    t.put("same", .Numbers([1.0 for _ in 0..n]))?
+    t.put("y", .Numbers([i.to_f64() for i in 0..n]))?
+    assert (try t.pivot("id", "id", "y", .Mean)).err() == .Some(.TooLarge { most: MOST_NUMBERS })
+    assert (try t.join(t, ["same"], .Both)).err() == .Some(.TooLarge { most: MOST_NUMBERS })
+    assert (try train(t, Training { target: "y", learner: .Tree { depth: 2 } })).err() == .Some(.TooLarge { most: MOST_NUMBERS })
+    // One huge cell does not make every line of a print as long.
+    let wide = Table.new()
+    wide.put("a", .Texts([.Some("x".repeat(100000)), .Some("b"), .Some("c")]))?
+    assert wide.show(3).len() < 2000
+}
+
+test "a saved tree must be a tree and say everything" {
+    let t = Table.new()
+    t.put("x", .Numbers([1.0, 2.0, 3.0, 4.0]))?
+    t.put("y", .Texts([.Some("a"), .Some("a"), .Some("b"), .Some("b")]))?
+    let text = train(t, Training { target: "y", learner: .Tree {} })?.save()
+    let cases = [("\"left\":1,", ""), ("\"left\":1,\"right\":2", "\"left\":1,\"right\":1"), ("\"feature\":0,", "\"feature\":0,\"extra\":0,"), ("\"redcell\":1", "\"redcell\":99")]
+    let odd = ""
+    for c in cases {
+        let changed = text.replace(c.0, c.1)
+        if changed == text || (try open_model(changed)).err() != .Some(.BadModel) { odd.push("${c.0} ") }
+    }
+    assert odd == "" && open_model(text)?.predict(t)?.at(3) == .Text("b")
+}

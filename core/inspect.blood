@@ -50,7 +50,7 @@ pub fn Table.show(t: Table, rows: u64) -> str {
     let texts: Vec<Vec<str>> = []
     for c in t.columns {
         let column: Vec<str> = [c.name.clone()]
-        for r in 0..shown { column.push(if c.data.is_missing(r) { "-" } else { short(c.data.at(r)) }) }
+        for r in 0..shown { column.push(if c.data.is_missing(r) { "-" } else { clipped(short(c.data.at(r)), 200) }) }
         texts.push(move column)
     }
     let widths: Vec<u64> = []
@@ -127,14 +127,17 @@ pub fn Table.describe(t: Table) -> Table fails { Error } {
         names.push(.Some(c.name.clone()))
         let (n, middle) = (s.len().to_f64(), mean(s))
         // The sums of the distances to the mean, to the powers 2, 3 and 4, in one pass.
-        let (squares, cubes, fourths) = (0.0f64, 0.0f64, 0.0f64)
+        let (drift, squares, cubes, fourths) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
         for x in s {
             let far = x - middle
             let square = far * far
+            drift += far
             squares += square
             cubes += square * far
             fourths += square * far * far
         }
+        // What is left of the mean's own rounding.
+        squares -= drift * drift / n
         let spread = if s.len() < 2 { std.f64.NAN } else { std.f64.sqrt(squares / (n - 1.0)) }
         let row: Vec<f64> = [n, middle, spread, quantile_sorted(s, 0.0), quantile_sorted(s, 0.25), quantile_sorted(s, 0.5), quantile_sorted(s, 0.75), quantile_sorted(s, 1.0), lean(n, squares, cubes), tails(n, squares, fourths)]
         for i in 0..row.len() { stats[i].push(row[i]) }
@@ -251,14 +254,24 @@ pub fn Table.correlations(t: Table, link: Link) -> Table fails { Error } {
     let labels: Vec<Option<str>> = []
     for n in names { labels.push(.Some(n.clone())) }
     out.put(free_name(names, "column"), .Texts(labels))?
+    // Ranks can be made once per column, unless missing cells leave different rows for each pair.
+    let is_whole = [present(c).len() == t.rows for c in columns]
+    let ready: Vec<Vec<f64>> = if link == .Ranked { [if is_whole[i] { ranks(columns[i]) } else { [] } for i in 0..columns.len()] } else { [] }
+    let lines: Vec<Vec<f64>> = [Vec.filled(names.len(), std.f64.NAN) for _ in names]
     for i in 0..names.len() {
-        let line: Vec<f64> = []
-        for j in 0..names.len() {
-            let (x, y) = both(columns[i], columns[j])
-            line.push(match link { .Straight => correlation(x, y)?, .Ranked => correlation(ranks(x), ranks(y))? })
+        for j in 0..i + 1 {
+            let link_of = match link {
+                .Straight => correlation(columns[i], columns[j])?
+                .Ranked => if is_whole[i] && is_whole[j] { correlation(ready[i], ready[j])? } else {
+                    let (x, y) = both(columns[i], columns[j])
+                    correlation(ranks(x), ranks(y))?
+                }
+            }
+            lines[i][j] = link_of
+            lines[j][i] = link_of
         }
-        out.put(names[i], .Numbers(line))?
     }
+    for i in 0..names.len() { out.put(names[i], .Numbers(lines[i].clone()))? }
     out
 }
 

@@ -111,12 +111,20 @@ pub fn errors(truth: [f64], answers: [f64]) -> Errors fails { Error } {
 pub fn Model.score(m: Model, t: Table) -> f64 fails { Error } {
     let known = t.drop_missing([m.target.clone()])?
     if m.classes.is_empty() { return errors(known.numbers(m.target)?, m.raw(known)?.data)?.explained }
-    confusion(known.data(m.target)?, m.predict(known)?)?.accuracy()
+    // Counted directly, as a table of all classes against all others could be huge.
+    let (truth, said) = (known.data(m.target)?, m.predict(known)?)
+    if known.rows == 0 { fail .Empty }
+    let right: u64 = 0
+    for r in 0..known.rows { if plain(truth.at(r)) == plain(said.at(r)) { right += 1 } }
+    share(right, known.rows)
 }
 
 /// Trains `folds` times, each time testing on a different part of the rows. Gives one score per part.
 /// Every part gets about the same share of each class.
 pub fn cross_check(t: Table, o: Training, folds: u64, seed: u64) -> Vec<f64> fails { Error } {
+    // Rows without an answer could otherwise fill a whole part.
+    let known = t.drop_missing([o.target.clone()])?
+    if known.rows < t.rows { return cross_check(known, o, folds, seed)? }
     if folds < 2 || folds > t.rows { fail .BadOption { name: "folds" } }
     let d = t.data(o.target)?
     let is_class = o.is_class || !(d is .Numbers(_))

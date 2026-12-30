@@ -1,0 +1,142 @@
+/// Finding the rows most like a given one without looking at all of them.
+namespace redcell
+
+/// Rows that lie close together, as a range of the reordered rows, in the smallest box that holds them.
+/// Its halves are the nodes `2 * i + 1` and `2 * i + 2`, as in a heap.
+@derive(Copy) priv struct Box { from: u64, to: u64, is_leaf: bool }
+
+/// A k-d tree. It is made from the training rows whenever a model answers, so it is not part of a saved model.
+priv struct Nearby {
+    cols: u64
+    /// The numbers of the rows, in the order of the tree, so that neighbours in space are neighbours in memory.
+    data: Vec<f64>
+    /// The training row that each of them was.
+    rows: Vec<u64>
+    boxes: Vec<Box>
+    /// Per box and column the least and the largest number.
+    lows: Vec<f64>
+    highs: Vec<f64>
+}
+
+priv const FEW: u64 = 16
+
+priv fn nearby_of(x: Matrix) -> Nearby {
+    let rows = [r for r in 0..x.rows]
+    let out = Nearby { cols: x.cols, data: Vec.with_capacity<f64>(x.data.len()), rows: [], boxes: [], lows: [], highs: [] }
+    // Splitting in the middle halves the rows at every level, so all levels but the last are full.
+    let levels: u64 = 1
+    while x.rows >> levels > FEW / 2 { levels += 1 }
+    let count = (1u64 << levels) - 1
+    for i in 0..count {
+        let (from, to) = if i == 0 { (0u64, x.rows) } else {
+            let above = out.boxes[(i - 1) / 2]
+            let middle = above.from + (above.to - above.from) / 2
+            if i % 2 == 1 { (above.from, middle) } else { (middle, above.to) }
+        }
+        let is_leaf = 2 * i + 2 >= count
+        let widest: (f64, u64) = (0.0, 0)
+        for c in 0..x.cols {
+            let (low, high) = (std.f64.INFINITY, -std.f64.INFINITY)
+            for r in rows[from..to] {
+                low = std.f64.min(low, x.at(r, c))
+                high = std.f64.max(high, x.at(r, c))
+            }
+            out.lows.push(low)
+            out.highs.push(high)
+            if high - low > widest.0 { widest = (high - low, c) }
+        }
+        out.boxes.push(Box { from, to, is_leaf })
+        if !is_leaf && widest.0 > 0.0 { halve(mut rows, from, to, x, widest.1) }
+    }
+    for r in rows { for v in x.row(r) { out.data.push(v) } }
+    out.rows = move rows
+    out
+}
+
+/// Moves the half of the rows with the smaller numbers in column `c` to the front of `from..to`.
+priv fn halve(mut rows: Vec<u64>, from: u64, to: u64, x: Matrix, c: u64) {
+    let middle = from + (to - from) / 2
+    let (low, high) = (from, to - 1)
+    while low < high {
+        // The middle one of three keeps sorted rows from being the slow case.
+        let (a, b, d) = (x.at(rows[low], c), x.at(rows[low + (high - low) / 2], c), x.at(rows[high], c))
+        let pivot = std.f64.max(std.f64.min(a, b), std.f64.min(std.f64.max(a, b), d))
+        let (i, j) = (low, high)
+        while true {
+            while x.at(rows[i], c) < pivot { i += 1 }
+            while x.at(rows[j], c) > pivot { j -= 1 }
+            if i >= j { break }
+            rows.swap(i, j)
+            i += 1
+            j -= 1
+        }
+        // What lies between the two parts, or the one row where they met, is where it belongs.
+        if (middle > j && middle < i) || (i == j && middle == i) { return }
+        if middle <= j { high = if i == j { j - 1 } else { j } } else { low = if i == j { i + 1 } else { i } }
+    }
+}
+
+/// The least that any row in box `i` can differ from `row`. Rounding cannot make it larger than the difference
+/// to a row in the box, as both are added up in the same order.
+@inline priv fn Nearby.least(t: Nearby, i: u64, row: [f64]) -> f64 {
+    let total: f64 = 0.0
+    let low: [f64] = t.lows[i * t.cols..(i + 1) * t.cols]
+    let high: [f64] = t.highs[i * t.cols..(i + 1) * t.cols]
+    for c in 0..row.len() {
+        let gap = std.f64.max(std.f64.max(low[c] - row[c], row[c] - high[c]), 0.0)
+        total += gap * gap
+    }
+    total
+}
+
+@inline priv fn is_farther(a: (f64, u64), b: (f64, u64)) -> bool { a.0 > b.0 || (a.0 == b.0 && a.1 > b.1) }
+
+/// The `count` rows nearest to `row`, nearest first, as (squared distance, row). Among equally near rows the earlier one counts.
+priv fn nearest(t: Nearby, row: [f64], count: u64, mut best: Vec<(f64, u64)>, mut open: Vec<(f64, u64)>) {
+    // `best` is a heap while the search runs, with the farthest row on top.
+    best.clear()
+    open.clear()
+    open.push((t.least(0, row), 0))
+    while open.try_pop() is .Some((least, i)) {
+        if best.len() == count && least > best[0].0 { continue }
+        let b = t.boxes[i]
+        if !b.is_leaf {
+            let (left, right) = ((t.least(2 * i + 1, row), 2 * i + 1), (t.least(2 * i + 2, row), 2 * i + 2))
+            // The nearer half goes on top, so that it is looked at first.
+            if left.0 <= right.0 {
+                open.push(right)
+                open.push(left)
+            } else {
+                open.push(left)
+                open.push(right)
+            }
+            continue
+        }
+        for k in b.from..b.to {
+            let other: [f64] = t.data[k * t.cols..(k + 1) * t.cols]
+            let total: f64 = 0.0
+            for c in 0..row.len() { total += (row[c] - other[c]) * (row[c] - other[c]) }
+            let one = (total, t.rows[k])
+            if best.len() < count {
+                let at = best.len()
+                best.push(one)
+                while at > 0 && is_farther(best[at], best[(at - 1) / 2]) {
+                    best.swap(at, (at - 1) / 2)
+                    at = (at - 1) / 2
+                }
+                continue
+            }
+            if !is_farther(best[0], one) { continue }
+            best[0] = one
+            let at: u64 = 0
+            while 2 * at + 1 < count {
+                let child = 2 * at + 1
+                if child + 1 < count && is_farther(best[child + 1], best[child]) { child += 1 }
+                if !is_farther(best[child], best[at]) { break }
+                best.swap(at, child)
+                at = child
+            }
+        }
+    }
+    best.sort_unstable_by { a, b => if is_farther(a, b) { .Greater } else if is_farther(b, a) { .Less } else { .Equal } }
+}

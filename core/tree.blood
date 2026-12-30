@@ -2,14 +2,17 @@
 namespace redcell
 
 /// `x[feature] <= cut` goes to `left`, all else to `right`. A leaf has `left` 0, as the root is nobody's child.
+@std.Json(deny_unknown_fields)
 @derive(std.Json) priv struct Node {
-    feature: u64 = 0
-    cut: f64 = 0.0
-    left: u64 = 0
-    right: u64 = 0
+    feature: u64
+    cut: f64
+    left: u64
+    right: u64
     /// The share of each class among the training rows here, or their mean.
     value: Vec<f64>
 }
+
+priv fn leaf(move value: Vec<f64>) -> Node { Node { feature: 0, cut: 0.0, left: 0, right: 0, value } }
 
 @derive(std.Json) priv struct Tree { nodes: Vec<Node> }
 
@@ -119,7 +122,7 @@ priv fn grow(x: Matrix, s: Sorted, goal: Goal, move start: Vec<u64>, g: Growth) 
     if goal.classes > 0 { return grow_classes(x, s, goal, start, g) }
     let state = g.seed
     let times: Vec<u64> = Vec.filled(x.rows, 0)
-    let nodes: Vec<Node> = [Node { value: node_value(goal, start) }]
+    let nodes: Vec<Node> = [leaf(node_value(goal, start))]
     let open: Vec<(u64, u64, Vec<u64>)> = [(0, 0, move start)]
     while open.try_pop() is .Some((at, depth, rows)) {
         if (g.depth > 0 && depth >= g.depth) || rows.len() / 2 < g.leaf || rows.len() < 2 || is_pure(goal, rows) { continue }
@@ -144,8 +147,8 @@ priv fn grow(x: Matrix, s: Sorted, goal: Goal, move start: Vec<u64>, g: Growth) 
         let high: Vec<u64> = []
         for r in rows { if x.at(r, cut.0) <= cut.1 { low.push(r) } else { high.push(r) } }
         let left = nodes.len()
-        nodes.push(Node { value: node_value(goal, low) })
-        nodes.push(Node { value: node_value(goal, high) })
+        nodes.push(leaf(node_value(goal, low)))
+        nodes.push(leaf(node_value(goal, high)))
         nodes[at].feature = cut.0
         nodes[at].cut = cut.1
         nodes[at].left = left
@@ -246,7 +249,7 @@ priv fn grow_classes(x: Matrix, s: Sorted, goal: Goal, start: [u64], g: Growth) 
     let room = Room { order: [], low: Vec.filled(goal.classes, 0), tally: [] }
     let all = Crowd { rows: [r for r in 0..x.rows if times[r] > 0], counts: Vec.filled(goal.classes, 0), total: start.len() }
     for r in all.rows { all.counts[y[r]] += times[r] }
-    let nodes: Vec<Node> = [Node { value: all.shares() }]
+    let nodes: Vec<Node> = [leaf(all.shares())]
     let open: Vec<(u64, u64, Crowd)> = [(0, 0, move all)]
     while open.try_pop() is .Some((at, depth, c)) {
         if (g.depth > 0 && depth >= g.depth) || c.total / 2 < g.leaf || c.total < 2 || c.counts.contains(c.total) { continue }
@@ -281,8 +284,8 @@ priv fn grow_classes(x: Matrix, s: Sorted, goal: Goal, start: [u64], g: Growth) 
             }
         }
         let left = nodes.len()
-        nodes.push(Node { value: low.shares() })
-        nodes.push(Node { value: high.shares() })
+        nodes.push(leaf(low.shares()))
+        nodes.push(leaf(high.shares()))
         nodes[at].feature = cut.feature
         nodes[at].cut = cut.at
         nodes[at].left = left

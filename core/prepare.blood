@@ -1,6 +1,9 @@
 /// From a table to the numbers a model learns from.
 namespace redcell
 
+/// The most numbers a matrix, a join or a pivot may hold: 2 GB of them.
+priv const MOST_NUMBERS: u64 = 250000000
+
 /// Numbers in rows.
 @derive(Eq, std.Json) pub struct Matrix { pub rows: u64 = 0, pub cols: u64 = 0, pub data: Vec<f64> = [] }
 
@@ -72,14 +75,14 @@ pub fn Recipe.learn(t: Table, columns: [str], scale: Scale) -> Recipe fails { Er
                 filled.push(if std.f64.is_nan(v[r]) { fill } else { v[r] })
             }
             let (shift, width) = match scale {
-                .Standard => (mean(filled), std.f64.sqrt(moment(filled, 2) / filled.len().to_f64()))
+                .Standard => (mean(filled), spread(filled))
                 .Range => (quantile(filled, 0.0), quantile(filled, 1.0) - quantile(filled, 0.0))
                 .Keep => (0.0f64, 1.0f64)
             }
             // A spread that rounding alone explains is none: dividing by it would blow up every new value.
             // Numbers too large to square are refused.
             if !std.f64.is_finite(shift) || !std.f64.is_finite(width) { fail .BadOption { name: "scale" } }
-            rules.push(Rule { name: name.clone(), is_number: true, fill, shift, scale: if width > 1e-15 * filled.len().to_f64() * std.f64.abs(shift) { width } else { 1.0 }, values: [] })
+            rules.push(Rule { name: name.clone(), is_number: true, fill, shift, scale: if width > 1e-15 * std.f64.abs(shift) { width } else { 1.0 }, values: [] })
         } else {
             let values = plain_values(d)
             if values.is_empty() { fail .Empty }
@@ -120,6 +123,8 @@ priv fn origins(r: Recipe) -> Vec<u64> {
 /// A value that the training rows never had becomes zeros.
 pub fn Recipe.apply(r: Recipe, t: Table) -> Matrix fails { Error } {
     let width = r.width()
+    // A column of texts that all differ becomes as many columns, which could take far more memory than the table.
+    if width > 0 && t.rows > MOST_NUMBERS / width { fail .TooLarge { most: MOST_NUMBERS } }
     let data: Vec<f64> = Vec.filled(t.rows * width, 0.0)
     let at: u64 = 0
     for rule in r.rules {
@@ -138,11 +143,12 @@ pub fn Recipe.apply(r: Recipe, t: Table) -> Matrix fails { Error } {
             let g = group_cells(d)
             // The new column of each group. One past the last stands for none.
             let none = rule.values.len()
+            let index = Map.new<str, u64>()
+            for k in 0..none { index.insert(rule.values[k].clone(), k) }
             let places: Vec<u64> = Vec.filled(g.first.len(), none)
             for j in 0..g.first.len() {
                 if d.is_missing(g.first[j]) { continue }
-                let s = plain(d.at(g.first[j]))
-                for k in 0..none { if rule.values[k] == s { places[j] = k } }
+                places[j] = index.lookup(plain(d.at(g.first[j]))) ?? none
             }
             for i in 0..t.rows { if places[g.of_row[i]] != none { data[i * width + at + places[g.of_row[i]]] = 1.0 } }
             at += rule.values.len()

@@ -82,3 +82,25 @@ test "every error has a sentence of its own" {
     for e in all { assert e.message().len() > 10 && seen.insert(e.message()) }
     assert (Error.NoColumn { name: "price" }).message() == "there is no column \"price\""
 }
+
+test "sums keep small numbers beside large ones" {
+    assert mean([1e16, 1.0, -1e16]) == 1.0 / 3.0
+    let tiny: Vec<f64> = [1e-200, 2e-200, 3e-200]
+    assert std.f64.abs(deviation(tiny) / 1e-200 - 1.0) < 1e-12 && std.f64.abs(correlation(tiny, [1.0, 2.0, 3.0])? - 1.0) < 1e-12
+    assert std.f64.abs(deviation([1e200, 2e200, 3e200]) / 1e200 - 1.0) < 1e-12
+    // Rows around a large number still differ enough to learn from.
+    let t = Table.new()
+    t.put("x", .Numbers([1e9 + i.to_f64() * 0.01 for i in 0..1000u64]))?
+    t.put("y", .Numbers([i.to_f64() for i in 0..1000u64]))?
+    assert train(t, Training { target: "y", learner: .Line { alpha: 1e-6 } })?.score(t)? > 0.999
+}
+
+test "an empty column does not stop training, and rows without an answer do not stop a cross-check" {
+    let t = Table.new()
+    t.put("x", .Numbers([i.to_f64() for i in 0..10u64]))?
+    t.put("notes", .Texts([Option<str>.None for _ in 0..10u64]))?
+    t.put("y", .Numbers([if i == 3 { std.f64.NAN } else { i.to_f64() } for i in 0..10u64]))?
+    let how = Training { target: "y", learner: .Tree {} }
+    assert train(t, how)?.score(t)? == 1.0 && cross_check(t, how, 9, 0)?.len() == 9
+    assert (try train(t, Training { target: "y", learner: .Tree {}, features: ["notes"] })).err() == .Some(.Empty)
+}

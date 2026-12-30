@@ -82,22 +82,32 @@ pub fn Table.group(t: Table, by: [str], sums: [(str, Sum)]) -> Table fails { Err
 /// One row per value of `down`, one column per value of `across`, and the sum of `cells` where they meet.
 /// Rows without a value in `across` go to a column called `(missing)`.
 pub fn Table.pivot(t: Table, down: str, across: str, cells: str, sum: Sum) -> Table fails { Error } {
-    let groups = grouped(t, [column_at(t, down)?])
+    let (rows, heads) = (column_at(t, down)?, column_at(t, across)?)
     let d = t.data(cells)?
-    let heads = t.data(across)?
-    let out = t.take([g[0] for g in groups])?.select([down.clone()])?
-    let found = t.unique(across)?
-    if heads.missing() > 0 { found.push(.Missing) }
+    let sides = group_rows(t, [rows])
+    let tops = group_rows(t, [heads])
+    // Division, as the product could overflow.
+    if !tops.first.is_empty() && sides.first.len() > MOST_NUMBERS / tops.first.len() { fail .TooLarge { most: MOST_NUMBERS } }
+    let out = t.take(sides.first)?.select([down.clone()])?
     let ids = ids_for(d, sum)
-    for head in found {
-        let line: Vec<f64> = []
-        for g in groups {
-            let rows: Vec<u64> = []
-            for r in g { if heads.at(r) == head { rows.push(r) } }
-            line.push(if rows.is_empty() { std.f64.NAN } else { summed(d, ids, rows, sum, cells)? })
+    let lines: Vec<Vec<f64>> = [Vec.filled(sides.first.len(), std.f64.NAN) for _ in tops.first]
+    // Only the places where rows meet are worked out.
+    for g in grouped(t, [rows, heads]) { lines[tops.of_row[g[0]]][sides.of_row[g[0]]] = summed(d, ids, g, sum, cells)? }
+    let gone: Option<u64> = .None
+    let names = Set.new<str>()
+    let _ = names.insert(down.clone())
+    for k in 0..lines.len() {
+        let head = t.columns[heads].data.at(tops.first[k])
+        if head is .Missing {
+            gone = .Some(k)
+            continue
         }
-        add(mut out, if head is .Missing { "(missing)" } else { head.text() }, .Numbers(line))?
+        let name = head.text()
+        if !names.insert(name.clone()) { fail .DuplicateColumn { name } }
+        out.columns.push(Column { name, data: .Numbers(lines[k].clone()) })
     }
+    // Rows without a value in `across` come last.
+    if gone is .Some(k) { add(mut out, "(missing)", .Numbers(lines[k].clone()))? }
     out
 }
 
@@ -155,6 +165,12 @@ pub fn Table.join(t: Table, other: Table, on: [str], join: Join) -> Table fails 
     // The rows of the second table in each group.
     let lists: Vec<Vec<u64>> = [[] for _ in g.first]
     for r in 0..other.rows { if !lacks(other, theirs, r) { lists[g.of_row[t.rows + r]].push(r) } }
+    // Equal keys on both sides multiply, so count the rows before making them.
+    let total: u64 = other.rows
+    for r in 0..t.rows {
+        total += if lacks(t, mine, r) { 1 } else { std.num.max(lists[g.of_row[r]].len(), 1) }
+        if total > MOST_NUMBERS / (t.columns.len() + other.columns.len()) { fail .TooLarge { most: MOST_NUMBERS } }
+    }
     let left: Vec<Option<u64>> = []
     let right: Vec<Option<u64>> = []
     let used = Vec.filled(other.rows, false)

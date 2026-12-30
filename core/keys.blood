@@ -59,8 +59,9 @@ priv struct Groups { of_row: Vec<u64>, first: Vec<u64> }
 priv fn group_codes(columns: [Vec<u64>], rows: u64) -> Groups {
     let of_row = Vec.with_capacity<u64>(rows)
     let first: Vec<u64> = []
-    // The hashes start from a number that depends on every cell. Otherwise a stranger could write a file whose
-    // rows all want the same slot, which would make this slow.
+    // The hashes start from a number that depends on every cell, so a file whose rows all want the same slot is
+    // hard to write. If someone manages it anyway, sorting takes over.
+    let steps: u64 = 0
     let start: u64 = rows
     for c in columns { for code in c { start = mixed(start ^ code) } }
     let hashes: Vec<u64> = Vec.filled(rows, start)
@@ -72,6 +73,7 @@ priv fn group_codes(columns: [Vec<u64>], rows: u64) -> Groups {
         let at = hashes[r] & mask
         let found: Option<u64> = .None
         while slots[at] != 0 {
+            steps += 1
             let g = slots[at] - 1
             let twin = first[g]
             if hashes[twin] == hashes[r] {
@@ -84,6 +86,7 @@ priv fn group_codes(columns: [Vec<u64>], rows: u64) -> Groups {
             }
             at = (at + 1) & mask
         }
+        if steps > 32 * rows + 1000 { return group_sorted(columns, rows) }
         if found is .Some(g) {
             of_row.push(g)
             continue
@@ -99,6 +102,28 @@ priv fn group_codes(columns: [Vec<u64>], rows: u64) -> Groups {
             while slots[free] != 0 { free = (free + 1) & mask }
             slots[free] = g + 1
         }
+    }
+    Groups { of_row, first }
+}
+
+/// What `group_codes` gives, by sorting. Slower, but no input makes it much slower than any other.
+priv fn group_sorted(columns: [Vec<u64>], rows: u64) -> Groups {
+    let order = [r for r in 0..rows]
+    for c in columns { order = sort_rows_by(c, move order) }
+    // Equal rows now lie side by side, the first of them in front.
+    let leader: Vec<u64> = Vec.filled(rows, 0)
+    for i in 0..rows {
+        let is_same = i > 0
+        if i > 0 { for c in columns { if c[order[i]] != c[order[i - 1]] { is_same = false } } }
+        leader[order[i]] = if is_same { leader[order[i - 1]] } else { order[i] }
+    }
+    let first: Vec<u64> = []
+    let of_row: Vec<u64> = Vec.filled(rows, 0)
+    for r in 0..rows {
+        if leader[r] == r {
+            of_row[r] = first.len()
+            first.push(r)
+        } else { of_row[r] = of_row[leader[r]] }
     }
     Groups { of_row, first }
 }

@@ -173,7 +173,7 @@ An HTML report takes 45 µs for 100 tested rows, 0.4 ms for 1000 and 1.8 ms for 
 - Texts from the data cannot become markup or script in a chart, a page or a report. The pages load nothing from the network.
 - `read_csv` stops at `max_cells`. Long names are cut in charts, so that they cannot fill the page.
 - A saved model is data. Opening one runs no code, and a damaged one is refused.
-- What is not covered: the size of a file in bytes, the size of a saved model, and formulas in CSV. See the limits below.
+- What is not covered: the size of a CSV file in bytes. See the limits below.
 
 ## Limits
 
@@ -181,8 +181,9 @@ An HTML report takes 45 µs for 100 tested rows, 0.4 ms for 1000 and 1.8 ms for 
 - `read_csv` stops at 100 million cells unless you raise `max_cells`.
 - A scatter plot draws 5000 rows at most and says so in its title. The reports draw every tested row, so test on thousands of rows, not millions.
 - No deep learning, no GPU, no Excel or Parquet.
-- `csv` writes texts as they are. If strangers wrote them, one that starts with `=` can run as a formula in a spreadsheet program.
-- `open_model` checks a file but does not limit its size. Check that first if strangers can send you models.
+- `csv` writes texts as they are. If strangers wrote them, one that starts with `=` can run as a formula in a spreadsheet program. `csv_with(CsvWriter { is_guarded: true })` puts a `'` in front of those.
+- `open_model` takes files up to 256 MB, and `open_model_with` takes a limit of your own.
+- A matrix, a join or a pivot holds at most 250 million numbers. Anything larger is refused with `TooLarge` before memory is taken.
 - It cannot open Python's pickle or joblib files.
 - `Neighbors` compares each row with every training row, and its saved model holds those rows.
 - What pushed the model is exact for the model, but it does not tell you what causes what.

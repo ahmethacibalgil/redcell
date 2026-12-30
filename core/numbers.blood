@@ -20,14 +20,17 @@ priv fn sorted(v: [f64]) -> Vec<f64> {
 /// NaN when there are no numbers, as for all of these.
 pub fn mean(v: [f64]) -> f64 {
     let n: u64 = 0
-    let total: f64 = 0.0
+    // Neumaier's sum: `lost` gathers the digits that each addition drops, so that small numbers survive beside large ones.
+    let (total, lost): (f64, f64) = (0.0, 0.0)
     let has_infinity = false
     let first = std.f64.NAN
     let is_flat = true
     for x in v {
-        if std.f64.is_nan(x) { continue }
+        if x != x { continue }
         n += 1
-        total += x
+        let next_total = total + x
+        lost += if std.f64.abs(total) >= std.f64.abs(x) { (total - next_total) + x } else { (x - next_total) + total }
+        total = next_total
         if n == 1 { first = x }
         if x != first { is_flat = false }
         if std.f64.is_infinite(x) { has_infinity = true }
@@ -35,25 +38,45 @@ pub fn mean(v: [f64]) -> f64 {
     if n == 0 { return std.f64.NAN }
     // Rounding must not give equal numbers a mean beside them, as they would then seem to vary.
     if is_flat { return first }
-    if std.f64.is_finite(total) || has_infinity { return total / n.to_f64() }
+    if has_infinity { return total / n.to_f64() }
+    if std.f64.is_finite(total) { return (total + lost) / n.to_f64() }
     // The sum is too large to hold, but the mean is not.
     let small: f64 = 0.0
-    for x in v { if !std.f64.is_nan(x) { small += x / n.to_f64() } }
+    for x in v { if x == x { small += x / n.to_f64() } }
     small
 }
 
 /// The sum of the distances to the mean, each to this power.
 priv fn moment(v: [f64], power: u64) -> f64 {
     let m = mean(v)
-    let total: f64 = 0.0
+    let (total, drift, n): (f64, f64, f64) = (0.0, 0.0, 0.0)
     for x in v {
-        if !std.f64.is_nan(x) {
-            let part: f64 = 1.0
-            for _ in 0..power { part *= x - m }
-            total += part
-        }
+        if x != x { continue }
+        let part: f64 = 1.0
+        for _ in 0..power { part *= x - m }
+        total += part
+        drift += x - m
+        n += 1.0
     }
-    total
+    // What is left of the mean's own rounding.
+    if power == 2 && n > 0.0 { std.f64.max(total - drift * drift / n, 0.0) } else { total }
+}
+
+/// The root of the mean squared distance to the mean, measured in units of the largest distance, so that no square
+/// is too large or too small to hold.
+priv fn spread(v: [f64]) -> f64 {
+    let m = mean(v)
+    let (unit, n): (f64, f64) = (0.0, 0.0)
+    for x in v {
+        if x != x { continue }
+        unit = std.f64.max(unit, std.f64.abs(x - m))
+        n += 1.0
+    }
+    if n == 0.0 { return std.f64.NAN }
+    if unit == 0.0 || !std.f64.is_finite(unit) { return unit }
+    let total: f64 = 0.0
+    for x in v { if x == x { total += (x - m) / unit * ((x - m) / unit) } }
+    unit * std.f64.sqrt(total / n)
 }
 
 /// The sample variance, which divides by one less than the count.
@@ -62,7 +85,10 @@ pub fn variance(v: [f64]) -> f64 {
     if n < 2 { std.f64.NAN } else { moment(v, 2) / (n - 1).to_f64() }
 }
 
-pub fn deviation(v: [f64]) -> f64 { std.f64.sqrt(variance(v)) }
+pub fn deviation(v: [f64]) -> f64 {
+    let n = present(v).len().to_f64()
+    if n < 2.0 { std.f64.NAN } else { spread(v) * std.f64.sqrt(n / (n - 1.0)) }
+}
 
 /// The value below which this share of the numbers lies, on a straight line between neighbours.
 pub fn quantile(v: [f64], share: f64) -> f64 { quantile_sorted(sorted(v), share) }
@@ -124,10 +150,17 @@ pub fn correlation(a: [f64], b: [f64]) -> f64 fails { Error } {
     let (x, y) = both(a, b)
     if x.len() < 2 { return std.f64.NAN }
     let (mx, my) = (mean(x), mean(y))
-    let sxy: f64 = 0.0
-    for i in 0..x.len() { sxy += (x[i] - mx) * (y[i] - my) }
-    let scale = std.f64.sqrt(moment(x, 2)) * std.f64.sqrt(moment(y, 2))
-    if scale == 0.0 { std.f64.NAN } else { std.f64.clamp(sxy / scale, -1.0, 1.0) }
+    // In units of the spread, so that neither tiny nor huge numbers are lost.
+    let (ux, uy) = (spread(x), spread(y))
+    if !(ux > 0.0 && uy > 0.0) { return std.f64.NAN }
+    let (sxy, sxx, syy): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for i in 0..x.len() {
+        let (dx, dy) = ((x[i] - mx) / ux, (y[i] - my) / uy)
+        sxy += dx * dy
+        sxx += dx * dx
+        syy += dy * dy
+    }
+    std.f64.clamp(sxy / (std.f64.sqrt(sxx) * std.f64.sqrt(syy)), -1.0, 1.0)
 }
 
 priv fn both(a: [f64], b: [f64]) -> (Vec<f64>, Vec<f64>) {

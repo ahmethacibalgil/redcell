@@ -2,6 +2,23 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Before `1.0.0` any version may break compatibility.
 
+## [Unreleased]
+
+### Added
+- `csv_with` and `write_csv_with`: another delimiter, and texts that cannot run as formulas.
+- `open_model_with` and `read_model_with`: a limit on the size of a model file, 256 MB by default.
+- `TooLarge` for matrices, joins and pivots that would not fit in memory.
+
+### Changed
+- Reading, summaries, sorting, grouping, repeats, logistic regression and class trees are faster. See the README.
+- Nearest neighbors are found with a tree instead of a look at every row.
+- Means keep small numbers beside large ones, so results can differ from `0.1.0` in the last digits.
+- A feature without a single value is left out when `features` is empty, and `cross_check` leaves out rows without an answer.
+
+### Fixed
+- Tiny numbers such as `1e-200` no longer count as constant.
+- Saved trees that miss a field, name an unknown one or share a branch are refused.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

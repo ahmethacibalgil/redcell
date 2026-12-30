@@ -21,6 +21,11 @@ pub fn write_csv(t: Table, path: str) needs { std.sys.Fs } fails { std.sys.IoErr
     std.sys.write_text(path, t.csv())?
 }
 
+/// `write_csv` with another delimiter, or guarded against formulas.
+pub fn write_csv_with(t: Table, path: str, o: CsvWriter) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    std.sys.write_text(path, t.csv_with(o)?)?
+}
+
 /// Reads a whole CSV text. A column becomes numbers or flags only if every cell that is not missing fits.
 pub fn parse_csv(bytes: [u8], o: CsvReader) -> Table fails { Error } {
     if o.delimiter == '"' || o.delimiter == '\n' || o.delimiter == '\r' { fail .BadOption { name: "delimiter" } }
@@ -308,18 +313,47 @@ priv fn add_cells(mut d: Data, c: CellsOf, gaps: Gaps) -> bool {
     true
 }
 
+@derive(Copy) pub struct CsvWriter {
+    pub delimiter: u8 = ','
+    /// Put a `'` before texts and names that a spreadsheet program would run as a formula: those that start with
+    /// `=`, `+`, `-`, `@`, a tab or a carriage return. Turn it on if strangers wrote the texts and people will open
+    /// the file. Such texts then no longer read back as they were.
+    pub is_guarded: bool = false
+}
+
+/// A text as it goes into the file.
+priv fn CsvWriter.guarded(o: CsvWriter, s: str) -> str {
+    if !o.is_guarded || s.is_empty() { return s.clone() }
+    // Some programs drop the spaces in front before they look.
+    let first = s.trim()
+    let starts = if first.is_empty() { s.byte(0) } else { first.byte(0) }
+    let is_risky = starts == '=' || starts == '+' || starts == '-' || starts == '@' || s.byte(0) == '\t' || s.byte(0) == '\r'
+    if is_risky { "'$s" } else { s.clone() }
+}
+
+priv fn put_text(mut out: std.bytes.Bytes, s: str, o: CsvWriter, options: csv.Options) {
+    let text = o.guarded(s)
+    // Programs in some countries split at `;` or a tab, which must not bring a hidden `=` to the front of a cell.
+    if o.is_guarded && !csv.needs_quotes(std.bytes.of_str(text), options) && (text.contains(";") || text.contains("\t") || text.contains(",")) { out.push_str("\"$text\"") }
+    else { csv.write_field(mut out, std.bytes.of_str(text), options) }
+}
+
 /// The table as CSV. Missing cells are empty.
-pub fn Table.csv(t: Table) -> str {
+pub fn Table.csv(t: Table) -> str { t.csv_with(CsvWriter {}) ?? "" }
+
+/// `csv` with another delimiter, or guarded against formulas.
+pub fn Table.csv_with(t: Table, o: CsvWriter) -> str fails { Error } {
+    if o.delimiter == '"' || o.delimiter == '\n' || o.delimiter == '\r' || o.delimiter > 127 { fail .BadOption { name: "delimiter" } }
     let out = std.bytes.Bytes.new()
-    let options = csv.Options.rfc4180()
+    let options = csv.Options { delimiter: o.delimiter }
     for i in 0..t.columns.len() {
-        if i > 0 { out.push_byte(',') }
-        csv.write_field(mut out, std.bytes.of_str(t.columns[i].name), options)
+        if i > 0 { out.push_byte(o.delimiter) }
+        put_text(mut out, t.columns[i].name, o, options)
     }
     out.push_byte('\n')
     for r in 0..t.rows {
         for i in 0..t.columns.len() {
-            if i > 0 { out.push_byte(',') }
+            if i > 0 { out.push_byte(o.delimiter) }
             let cell = t.columns[i].data.at(r)
             let text = cell.text()
             // The point keeps a long number from being read as a code.
@@ -329,6 +363,7 @@ pub fn Table.csv(t: Table) -> str {
                 out.push_byte('"')
                 out.push_byte('"')
             }
+            else if cell is .Text(_) { put_text(mut out, text, o, options) }
             else { csv.write_field(mut out, std.bytes.of_str(text), options) }
         }
         out.push_byte('\n')

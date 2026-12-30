@@ -1,0 +1,24 @@
+namespace redcell
+
+test "the tree finds what looking at every row finds" (seed: u64, mut tape: std.Tape) {
+    let (rows, cols) = (1 + tape.pick(200), 1 + tape.pick(4))
+    // Few different numbers, so that many rows are equally near.
+    let steps = 2 + tape.pick(12)
+    let x = Matrix { rows, cols, data: [tape.pick(steps).to_f64() * 0.1 for _ in 0..rows * cols] }
+    let asked = [tape.pick(steps + 2).to_f64() * 0.1 - 0.1 for _ in 0..cols]
+    let count = 1 + tape.pick(std.num.min(rows, 9))
+    let all: Vec<(f64, u64)> = []
+    for r in 0..rows {
+        let total: f64 = 0.0
+        for c in 0..cols { total += (asked[c] - x.at(r, c)) * (asked[c] - x.at(r, c)) }
+        all.push((total, r))
+    }
+    all.sort_by { a, b => compare(a.0, b.0) }
+    let tree = nearby_of(x)
+    let best: Vec<(f64, u64)> = []
+    let open: Vec<(f64, u64)> = []
+    nearest(tree, asked, count, mut best, mut open)
+    let odd = ""
+    for i in 0..count { if best[i].0 != all[i].0 || best[i].1 != all[i].1 { odd.push("$i ") } }
+    assert odd == "" && best.len() == count
+}

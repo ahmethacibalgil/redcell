@@ -53,7 +53,8 @@ priv fn started(t: Table, o: Training) -> Start fails { Error } {
     let known = t.drop_missing([o.target.clone()])?
     if known.rows == 0 { fail .Empty }
     let features = o.features.clone()
-    if features.is_empty() { for n in known.names() { if n != o.target { features.push(n.clone()) } } }
+    // A column without a single value has nothing to teach. Asking for one by name is refused further on.
+    if features.is_empty() { for c in known.columns { if c.name != o.target && c.data.missing() < known.rows { features.push(c.name.clone()) } } }
     let seen = Set.new<str>()
     for f in features { if f == o.target || !seen.insert(f.clone()) { fail .DuplicateColumn { name: f.clone() } } }
     let is_class = o.is_class || !(known.data(o.target)? is .Numbers(_))
@@ -126,13 +127,12 @@ pub fn train_wide(t: Table, o: Training) -> Model needs { std.tasks.Tasks } fail
 priv fn class_numbers(t: Table, name: str, classes: [str]) -> Vec<u64> fails { Error } {
     let d = t.data(name)?
     let g = group_cells(d)
+    let index = Map.new<str, u64>()
+    for k in 0..classes.len() { index.insert(classes[k].clone(), k) }
     // Groups come in the order of their first rows, so the first misfit is the first bad row.
     let places: Vec<u64> = []
     for r in g.first {
-        let s = plain(d.at(r))
-        let at: Option<u64> = .None
-        for k in 0..classes.len() { if classes[k] == s { at = .Some(k) } }
-        let .Some(k) = at else { fail .BadCell { name: name.clone(), row: r } }
+        let .Some(k) = index.lookup(plain(d.at(r))) else { fail .BadCell { name: name.clone(), row: r } }
         places.push(k)
     }
     [places[k] for k in g.of_row]
@@ -143,11 +143,17 @@ pub fn Model.raw(m: Model, t: Table) -> Matrix fails { Error } {
     let x = m.recipe.apply(t)?
     let width = std.num.max(m.classes.len(), 1)
     let data: Vec<f64> = []
+    let nearby: Option<Nearby> = if m.fitted is .Near { x: known, .. } { .Some(nearby_of(known)) } else { .None }
+    let best: Vec<(f64, u64)> = []
+    let open: Vec<(f64, u64)> = []
     for r in 0..x.rows {
         let row = x.row(r)
         let said: Vec<f64> = match m.fitted {
             .Lines(l) => if m.classes.is_empty() { [lines_at(l, row, 0)] } else { line_chances(l, row) }
-            .Near { count, x: known, y } => near(known, y, m.classes.len(), count, row)
+            .Near { count, y, .. } => {
+                if nearby is .Some(tree) { nearest(tree, row, count, mut best, mut open) }
+                vote(best, y, m.classes.len())
+            }
             .Trees(trees) => trees_say(trees, row)
             .Boosted(b) => if m.classes.is_empty() { boosted_at(b, row) } else { chances_of(boosted_at(b, row)) }
         }
@@ -159,21 +165,11 @@ pub fn Model.raw(m: Model, t: Table) -> Matrix fails { Error } {
     Matrix { rows: x.rows, cols: width, data }
 }
 
-priv fn near(known: Matrix, y: [f64], classes: u64, count: u64, row: [f64]) -> Vec<f64> {
-    let gaps: Vec<(f64, u64)> = []
-    for r in 0..known.rows {
-        let other = known.row(r)
-        let total: f64 = 0.0
-        for i in 0..row.len() { total += (row[i] - other[i]) * (row[i] - other[i]) }
-        gaps.push((total, r))
-    }
-    // Among equally near rows the earlier one counts.
-    gaps.sort_unstable_by { a, b => if a.0 != b.0 { compare(a.0, b.0) } else if a.1 < b.1 { .Less } else { .Greater } }
+/// What the nearest training rows say: the share of each class, or their mean.
+priv fn vote(best: [(f64, u64)], y: [f64], classes: u64) -> Vec<f64> {
     let out: Vec<f64> = Vec.filled(std.num.max(classes, 1), 0.0)
-    for i in 0..count {
-        let v = y[gaps[i].1]
-        if classes == 0 { out[0] += v / count.to_f64() } else { out[v.to_u64()] += 1.0 / count.to_f64() }
-    }
+    let count = best.len().to_f64()
+    for b in best { if classes == 0 { out[0] += y[b.1] / count } else { out[y[b.1].to_u64()] += 1.0 / count } }
     out
 }
 
@@ -236,6 +232,7 @@ priv fn pushes(m: Model, t: Table, k: u64) -> Vec<f64> fails { Error } {
             for i in 0..b.trees.len() { if i % b.base.len() == line { add_steps(b.trees[i], x.row(r), 0, sign * b.rate, from, r * width, mut out) } }
         }
     }
+    for i in 0..out.len() { if !std.f64.is_finite(out[i]) { fail .NonFinite { row: i / width } } }
     out
 }
 
@@ -248,6 +245,14 @@ priv fn add_steps(t: Tree, x: [f64], k: u64, part: f64, from: [u64], start: u64,
 }
 
 const FORMAT: u64 = 1
+
+/// How to open a saved model.
+@derive(Copy) pub struct ModelReader {
+    /// The largest file to accept, so that one from a stranger cannot use up the memory. A model takes up to about
+    /// ten times as much memory as its file.
+    pub max_bytes: u64 = 268435456
+}
+
 @derive(std.Json) priv struct Saved { redcell: u64, model: Model }
 
 /// The whole model as JSON. It holds only numbers and names, so opening one runs no code.
@@ -256,7 +261,11 @@ pub fn Model.save(m: Model) -> str { std.json.encode(Saved { redcell: FORMAT, mo
 
 /// Refuses a file that `save` could not have written. Whatever it accepts can answer without a trap or an
 /// endless loop, though numbers made up by hand can still add up to a `NonFinite` error.
-pub fn open_model(text: str) -> Model fails { Error } {
+pub fn open_model(text: str) -> Model fails { Error } { open_model_with(text, ModelReader {})? }
+
+/// `open_model` with a limit of your own.
+pub fn open_model_with(text: str, o: ModelReader) -> Model fails { Error } {
+    if text.len() > o.max_bytes { fail .TooLarge { most: o.max_bytes } }
     let saved = std.json.decode<Saved>(text) catch { _ => fail .BadModel }
     let m = saved.model.clone()
     if saved.redcell != FORMAT || !is_sound(m) { fail .BadModel }
@@ -265,10 +274,21 @@ pub fn open_model(text: str) -> Model fails { Error } {
 
 pub fn write_model(m: Model, path: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(path, m.save())? }
 
-pub fn read_model(path: str) -> Model needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+pub fn read_model(path: str) -> Model needs { std.sys.Fs } fails { Error, std.sys.IoError } { read_model_with(path, ModelReader {})? }
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.size(file)?
+}
+
+/// `read_model` with a limit of your own. A larger file is refused before it is read.
+pub fn read_model_with(path: str, o: ModelReader) -> Model needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let size = file_size(path)?
+    if size > o.max_bytes { fail Error.TooLarge { most: o.max_bytes } }
     let bytes = std.sys.Fs.read(path)?
     let text = std.bytes.to_str(bytes) catch { _ => fail Error.BadModel }
-    open_model(text)?
+    open_model_with(text, o)?
 }
 
 priv fn is_sound(m: Model) -> bool {
@@ -305,6 +325,8 @@ priv fn is_sound(m: Model) -> bool {
 priv fn are_sound(trees: [Tree], width: u64, answers: u64, are_shares: bool) -> bool {
     for t in trees {
         if t.nodes.is_empty() { return false }
+        // Every node but the root has one parent, so the paths are no longer than the tree is large.
+        let depths: Vec<u64> = Vec.filled(t.nodes.len(), 0)
         for i in 0..t.nodes.len() {
             let n = t.nodes[i]
             if n.value.len() != answers || !are_finite(n.value) || !std.f64.is_finite(n.cut) { return false }
@@ -318,7 +340,11 @@ priv fn are_sound(trees: [Tree], width: u64, answers: u64, are_shares: bool) -> 
             }
             if n.left == 0 { continue }
             // Children come after their parent, so no path can go round in circles.
-            if n.feature >= width || n.left <= i || n.right <= i || n.left >= t.nodes.len() || n.right >= t.nodes.len() { return false }
+            if n.feature >= width || n.left <= i || n.right <= i || n.left >= t.nodes.len() || n.right >= t.nodes.len() || n.left == n.right { return false }
+            for child in [n.left, n.right] {
+                if depths[child] != 0 { return false }
+                depths[child] = depths[i] + 1
+            }
         }
     }
     true

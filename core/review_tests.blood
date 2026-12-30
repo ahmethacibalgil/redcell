@@ -116,7 +116,7 @@ test "extreme options and numbers do not trap" {
     let (a, b) = t.split(Split { share: 0.5, seed: std.u64.MAX, even: "y" })?
     assert a.rows() == 2 && b.rows() == 2
     let big = rd("s,y\n1e200,a\n2e200,a\n3e200,b\n4e200,b\n")?
-    assert (try train(big, Training { target: "y", learner: .Tree {} })).err() is .Some(.BadOption { .. })
+    assert train(big, Training { target: "y", learner: .Tree {} })?.score(big)? == 1.0
     assert train(big, Training { target: "y", learner: .Tree {}, scale: .Keep })?.score(big)? == 1.0
     let lists: Vec<Vec<f64>> = [[0.0, 5e-324], [-1.7e308, 1.7e308, 1.0], [1e16, 1e16 + 2.0]]
     for v in lists {

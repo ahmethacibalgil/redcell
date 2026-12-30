@@ -48,7 +48,9 @@ test "groups hold equal rows and no others" (seed: u64, mut tape: std.Tape) {
         if twin.is_none() { first.push(r) }
         if g.of_row[r] != (twin ?? first.len() - 1) { odd.push("row $r ") }
     }
-    assert odd == "" && g.first == first
+    let long = LongTexts { places: Map.new<str, u64>() }
+    let slow = group_sorted([codes(t.columns[c].data, mut long) for c in columns], t.rows)
+    assert odd == "" && g.first == first && slow.first == g.first && slow.of_row == g.of_row
 }
 
 test "sorting puts every pair of neighbours in order" (seed: u64, mut tape: std.Tape) {
@@ -142,4 +144,20 @@ test "two classes and the general way agree" {
             assert surprise(near, x, y, 0.7) >= quick
         }
     }
+}
+
+test "pivot gives what grouping by both columns gives" (seed: u64, mut tape: std.Tape) {
+    let t = drawn_table(mut tape)?
+    let sum = [Sum.Mean, .Count, .Least, .Distinct][tape.pick(4)]
+    let wide = t.pivot("f", "s", "at", sum)?
+    let long = t.group(["f", "s"], [("at", sum)])?
+    let odd = ""
+    for r in 0..long.rows {
+        let head = match long.cell("s", r)? { .Text(s) => s, _ => "(missing)" }
+        for w in 0..wide.rows { if wide.cell("f", w)? == long.cell("f", r)? && wide.cell(head, w)? != long.columns[2].data.at(r) { odd.push("$r ") } }
+    }
+    // Every other place is empty.
+    let filled: u64 = 0
+    for c in wide.columns[1..] { filled += wide.rows - c.data.missing() }
+    assert odd == "" && filled == long.rows - long.columns[2].data.missing()
 }

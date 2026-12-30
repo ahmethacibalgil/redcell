@@ -13,7 +13,7 @@ priv fn compare(a: f64, b: f64) -> Ordering {
 
 priv fn sorted(v: [f64]) -> Vec<f64> {
     let out = present(v)
-    out.sort_by { a, b => compare(a, b) }
+    std.slice.sort_f64(mut out)
     out
 }
 
@@ -81,30 +81,32 @@ priv fn quantile_sorted(v: [f64], share: f64) -> f64 {
 pub fn median(v: [f64]) -> f64 { quantile(v, 0.5) }
 
 /// How far the numbers lean to one side: above 0 with a long tail of high values. Corrected for small samples.
-pub fn skewness(v: [f64]) -> f64 {
-    let n = present(v).len().to_f64()
-    let m2 = moment(v, 2) / n
+pub fn skewness(v: [f64]) -> f64 { lean(present(v).len().to_f64(), moment(v, 2), moment(v, 3)) }
+
+/// The skewness of `n` numbers from the sums of their squared and cubed distances to the mean.
+priv fn lean(n: f64, squares: f64, cubes: f64) -> f64 {
+    let m2 = squares / n
     if !(n >= 3.0) { return std.f64.NAN }
     if m2 == 0.0 { return 0.0 }
-    let g = (moment(v, 3) / n) / (m2 * std.f64.sqrt(m2))
+    let g = (cubes / n) / (m2 * std.f64.sqrt(m2))
     g * std.f64.sqrt(n * (n - 1.0)) / (n - 2.0)
 }
 
 /// How heavy the tails are: 0 for a bell curve. Corrected for small samples.
-pub fn kurtosis(v: [f64]) -> f64 {
-    let n = present(v).len().to_f64()
-    let m2 = moment(v, 2) / n
+pub fn kurtosis(v: [f64]) -> f64 { tails(present(v).len().to_f64(), moment(v, 2), moment(v, 4)) }
+
+/// The same for the kurtosis, from the sums of the second and fourth powers.
+priv fn tails(n: f64, squares: f64, fourths: f64) -> f64 {
+    let m2 = squares / n
     if !(n >= 4.0) { return std.f64.NAN }
     if m2 == 0.0 { return 0.0 }
-    let g = (moment(v, 4) / n) / (m2 * m2) - 3.0
+    let g = (fourths / n) / (m2 * m2) - 3.0
     (n - 1.0) / ((n - 2.0) * (n - 3.0)) * ((n + 1.0) * g + 6.0)
 }
 
 /// The place of each number in order, from 1. Equal numbers share the mean of their places.
 pub fn ranks(v: [f64]) -> Vec<f64> {
-    let order: Vec<u64> = []
-    for i in 0..v.len() { if !std.f64.is_nan(v[i]) { order.push(i) } }
-    order.sort_by { a, b => compare(v[a], v[b]) }
+    let order = sort_rows_by([rank_of(x) for x in v], [i for i in 0..v.len() if !std.f64.is_nan(v[i])])
     let out: Vec<f64> = Vec.filled(v.len(), std.f64.NAN)
     let i: u64 = 0
     while i < order.len() {

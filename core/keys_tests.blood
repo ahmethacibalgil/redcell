@@ -1,0 +1,145 @@
+/// The fast ways through sorting, grouping and reading must give what the slow, plain ways give.
+namespace redcell
+
+priv fn drawn_number(mut tape: std.Tape) -> f64 {
+    let picks: Vec<f64> = [0.0, -0.0, std.f64.NAN, 1.0, -1.0, 1.5, 1e300, -1e300, std.f64.INFINITY, -std.f64.INFINITY, 5e-324]
+    if tape.pick(3) == 0 { picks[tape.pick(picks.len())] } else { (tape.pick(40).to_f64() - 20.0) / 4.0 }
+}
+
+priv fn drawn_text(mut tape: std.Tape) -> Option<str> {
+    let picks = ["", "a", "b", "ab", "sevenxx", "eightxxx", "eightxxy", "ığüşöç", "a much longer text than fits into any code", "0"]
+    if tape.pick(6) == 0 { .None } else { .Some(picks[tape.pick(picks.len())].clone()) }
+}
+
+/// Mostly small, sometimes past the size where sorting changes its method.
+priv fn drawn_table(mut tape: std.Tape) -> Table fails { Error } {
+    let n = if tape.pick(4) == 0 { 256 + tape.pick(300) } else { tape.pick(30) }
+    let t = Table.new()
+    t.put("x", .Numbers([drawn_number(mut tape) for _ in 0..n]))?
+    t.put("s", .Texts([drawn_text(mut tape) for _ in 0..n]))?
+    t.put("f", .Flags([match tape.pick(3) { 0 => .None, 1 => .Some(true), _ => .Some(false) } for _ in 0..n]))?
+    t.put("at", .Numbers([i.to_f64() for i in 0..n]))?
+    t
+}
+
+/// The plain comparison of two cells that are both there.
+priv fn compare_cells(d: Data, a: u64, b: u64) -> Ordering {
+    match d {
+        .Numbers(v) => compare(v[a], v[b])
+        .Texts(v) => match (v[a], v[b]) { (.Some(x), .Some(y)) => std.text.cmp(x, y), _ => .Equal }
+        .Flags(v) => compare(if v[a] ?? false { 1.0 } else { 0.0 }, if v[b] ?? false { 1.0 } else { 0.0 })
+    }
+}
+
+test "groups hold equal rows and no others" (seed: u64, mut tape: std.Tape) {
+    let t = drawn_table(mut tape)?
+    let columns: Vec<u64> = match tape.pick(5) { 0 => [0], 1 => [1], 2 => [2], 3 => [0, 1], _ => [2, 1, 0] }
+    let g = group_rows(t, columns)
+    let odd = ""
+    let first: Vec<u64> = []
+    for r in 0..t.rows {
+        // The plain way: compare with the first row of every group so far.
+        let twin: Option<u64> = .None
+        for k in 0..first.len() {
+            let is_same = true
+            for c in columns { if t.columns[c].data.at(r) != t.columns[c].data.at(first[k]) { is_same = false } }
+            if is_same { twin = .Some(k) }
+        }
+        if twin.is_none() { first.push(r) }
+        if g.of_row[r] != (twin ?? first.len() - 1) { odd.push("row $r ") }
+    }
+    assert odd == "" && g.first == first
+}
+
+test "sorting puts every pair of neighbours in order" (seed: u64, mut tape: std.Tape) {
+    let t = drawn_table(mut tape)?
+    let (one, two) = (if tape.pick(2) == 0 { Way.Up } else { Way.Down }, if tape.pick(2) == 0 { Way.Up } else { Way.Down })
+    let names = ["x", "s", "f"]
+    let (a, b) = (names[tape.pick(3)].clone(), names[tape.pick(3)].clone())
+    let sorted_table = t.sort([(a.clone(), one), (b.clone(), two)])?
+    let odd = ""
+    for r in 1..std.num.max(t.rows, 1) {
+        let order = Ordering.Equal
+        for k in [(a.clone(), one), (b.clone(), two)] {
+            let d = sorted_table.data(k.0)?
+            if order != .Equal { continue }
+            order = match (d.is_missing(r - 1), d.is_missing(r)) {
+                (true, true) => .Equal
+                (true, false) => .Greater
+                (false, true) => .Less
+                (false, false) => if k.1 == .Up { compare_cells(d, r - 1, r) } else { compare_cells(d, r, r - 1) }
+            }
+        }
+        // Rows that are equal in both columns keep their order.
+        let places = sorted_table.numbers("at")?
+        if order == .Greater || (order == .Equal && places[r - 1] >= places[r]) { odd.push("row $r ") }
+    }
+    let places = sorted_table.numbers("at")?
+    std.slice.sort_f64(mut places)
+    assert odd == "" && places == t.numbers("at")?
+}
+
+test "the quick way to read a number agrees with the careful one" (seed: u64, mut tape: std.Tape) {
+    let letters = ["0", "1", "2", "5", "9", "00", "123456", "7654321", ".", "-", "+", "e", " ", "5.", ".0"]
+    let text = ""
+    for _ in 0..1 + tape.pick(6) { text.push(letters[tape.pick(letters.len())]) }
+    let quick = plain_number(std.bytes.of_str(text))
+    let is_fine = if quick is .Some(x) { if exact_number(text) is .Some(y) { x.to_bits() == y.to_bits() } else { false } } else { true }
+    assert is_fine
+}
+
+test "every way to write a cell is read as the text that it holds" (seed: u64, mut tape: std.Tape) {
+    let texts = ["", " ", "NA", " NA ", "n", "nan", "nano", "None", "1", "-2.5", "007", "a\"b", "\"", "x,y", "two\nlines", "é", "true", " true", "1e3", "12345678901234567890"]
+    let n = 1 + tape.pick(12)
+    let csv_text = "a,b\n"
+    let raw: Vec<str> = []
+    for _ in 0..n {
+        let s = texts[tape.pick(texts.len())].clone()
+        let needs_quotes = s.contains("\"") || s.contains(",") || s.contains("\n") || tape.pick(3) == 0
+        csv_text.push(if needs_quotes { "\"${s.replace("\"", "\"\"")}\",k\n" } else { "$s,k\n" })
+        raw.push(s)
+    }
+    let kept = parse_csv(std.bytes.of_str(csv_text), CsvReader { texts: ["a"] })?
+    let guessed = parse_csv(std.bytes.of_str(csv_text), CsvReader {})?
+    let gaps = CsvReader {}.missing
+    let wanted: Vec<Cell> = [if gaps.contains(s.trim()) { .Missing } else { .Text(s.clone()) } for s in raw]
+    // The plain way to choose a kind: try each one on every text.
+    let (numbers, flags) = (0u64, 0u64)
+    for w in wanted {
+        match w {
+            .Text(s) => {
+                if exact_number(s).is_some() { numbers += 1 }
+                if flag(s).is_some() { flags += 1 }
+            }
+            _ => {
+                numbers += 1
+                flags += 1
+            }
+        }
+    }
+    let kind = if numbers == n { "number" } else if flags == n { "flag" } else { "text" }
+    assert [kept.cell("a", i)? for i in 0..n] == wanted && guessed.data("a")?.kind() == kind
+}
+
+test "a delimiter that is no letter cannot cut one in half" {
+    // 0xA9 is the second byte of the letter é.
+    let said = match try parse_csv(std.bytes.of_str("a\né\n"), CsvReader { delimiter: 0xa9 }) { .Err(e) => e.message(), .Ok(_) => "" }
+    assert said.contains("line 2")
+}
+
+test "two classes and the general way agree" {
+    let x = Matrix { rows: 8, cols: 2, data: [0.1, 1.0, 0.4, -1.0, 0.9, 0.5, 1.2, 0.0, -0.3, 0.2, 2.0, 1.0, -1.0, 0.3, 0.0, 0.0] }
+    let y: Vec<u64> = [0, 0, 1, 1, 0, 1, 1, 0]
+    let m = fit_logistic(x, y, 2, 0.7)?
+    let chances: Vec<f64> = Vec.filled(8, 0.0)
+    let quick = surprise_of_two([m.weights.at(0, 0), m.weights.at(0, 1), m.shifts[0]], [0.1, 1.0, 1.0, 0.4, -1.0, 1.0, 0.9, 0.5, 1.0, 1.2, 0.0, 1.0, -0.3, 0.2, 1.0, 2.0, 1.0, 1.0, -1.0, 0.3, 1.0, 0.0, 0.0, 1.0], y, 0.7, mut chances)
+    assert std.f64.abs(quick - surprise(m, x, y, 0.7)) < 1e-12
+    // No small step in any direction is better.
+    for i in 0..3u64 {
+        for step in [1e-3f64, -1e-3] {
+            let near = m.clone()
+            if i < 2 { near.weights.data[i] += step } else { near.shifts[0] += step }
+            assert surprise(near, x, y, 0.7) >= quick
+        }
+    }
+}

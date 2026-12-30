@@ -1,0 +1,165 @@
+/// Whole numbers that stand for cells, so that sorting and grouping need not compare the cells themselves.
+namespace redcell
+
+/// The high byte of a text's code says how the text is kept: up to 7 bytes in the code itself, or as a place in a list.
+const LISTED: u64 = 0xff << 56
+const GONE: u64 = 0xfe << 56
+
+/// A number that grows with `x`. 0 and -0 have the same one, and nothing comes after that of NaN.
+@inline priv fn rank_of(x: f64) -> u64 {
+    if x != x { return std.u64.MAX }
+    let bits = (x + 0.0).to_bits()
+    if bits >> 63 == 1 { ~bits } else { bits | (1 << 63) }
+}
+
+/// The texts that are too long to be their own code.
+priv struct LongTexts { places: Map<str, u64> }
+
+/// One code per cell. Equal cells, and no others, have equal codes. Two columns can only be compared
+/// if they share `long`.
+priv fn codes(d: Data, mut long: LongTexts) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(d.len())
+    match d {
+        .Numbers(v) => for x in v { out.push(rank_of(x)) }
+        .Flags(v) => for f in v { out.push(match f { .None => 2, .Some(b) => if b { 1 } else { 0 } }) }
+        .Texts(v) => for cell in v {
+            let .Some(s) = cell else {
+                out.push(GONE)
+                continue
+            }
+            let b: [u8] = s
+            if b.len() <= 7 {
+                let code: u64 = b.len()
+                for byte in b { code = code << 8 | byte.to_u64() }
+                // The length sits above the bytes, so that texts of different length differ.
+                out.push(code)
+            }
+            else if long.places.lookup(s) is .Some(at) { out.push(LISTED | at) }
+            else {
+                let at = long.places.len()
+                long.places.insert(s.clone(), at)
+                out.push(LISTED | at)
+            }
+        }
+    }
+    out
+}
+
+/// The group of each row, counted in the order the groups first appear, and the first row of each.
+priv struct Groups { of_row: Vec<u64>, first: Vec<u64> }
+
+/// SplitMix64's last steps: a change of one bit changes half of the others.
+@inline @overflow(wrap) priv fn mixed(x: u64) -> u64 {
+    let z = (x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+/// Rows with the same codes in every column form a group. All columns hold `rows` codes.
+priv fn group_codes(columns: [Vec<u64>], rows: u64) -> Groups {
+    let of_row = Vec.with_capacity<u64>(rows)
+    let first: Vec<u64> = []
+    // The hashes start from a number that depends on every cell. Otherwise a stranger could write a file whose
+    // rows all want the same slot, which would make this slow.
+    let start: u64 = rows
+    for c in columns { for code in c { start = mixed(start ^ code) } }
+    let hashes: Vec<u64> = Vec.filled(rows, start)
+    for c in columns { for r in 0..rows { hashes[r] = mixed(hashes[r] ^ c[r]) } }
+    // Each slot is empty (0) or holds a group plus one. At most half of them are in use.
+    let mask: u64 = 1023
+    let slots: Vec<u64> = Vec.filled(mask + 1, 0)
+    for r in 0..rows {
+        let at = hashes[r] & mask
+        let found: Option<u64> = .None
+        while slots[at] != 0 {
+            let g = slots[at] - 1
+            let twin = first[g]
+            if hashes[twin] == hashes[r] {
+                let is_same = true
+                for c in columns { if c[twin] != c[r] { is_same = false } }
+                if is_same {
+                    found = .Some(g)
+                    break
+                }
+            }
+            at = (at + 1) & mask
+        }
+        if found is .Some(g) {
+            of_row.push(g)
+            continue
+        }
+        of_row.push(first.len())
+        first.push(r)
+        slots[at] = first.len()
+        if first.len() * 2 <= mask { continue }
+        mask = mask * 4 + 3
+        slots = Vec.filled(mask + 1, 0)
+        for g in 0..first.len() {
+            let free = hashes[first[g]] & mask
+            while slots[free] != 0 { free = (free + 1) & mask }
+            slots[free] = g + 1
+        }
+    }
+    Groups { of_row, first }
+}
+
+/// The groups of rows that are equal in these columns. Missing cells are equal to each other.
+priv fn group_rows(t: Table, columns: [u64]) -> Groups {
+    let long = LongTexts { places: Map.new<str, u64>() }
+    group_codes([codes(t.columns[c].data, mut long) for c in columns], t.rows)
+}
+
+priv fn group_cells(d: Data) -> Groups {
+    let long = LongTexts { places: Map.new<str, u64>() }
+    group_codes([codes(d, mut long)], d.len())
+}
+
+/// One number per cell that grows with the cell, or falls with `.Down`. Missing cells have the largest.
+priv fn sort_keys(d: Data, way: Way) -> Vec<u64> {
+    let out: Vec<u64> = match d {
+        .Numbers(v) => [rank_of(x) for x in v]
+        .Flags(v) => [match f { .None => std.u64.MAX, .Some(b) => if b { 1 } else { 0 } } for f in v]
+        .Texts(v) => {
+            let g = group_cells(d)
+            let order = [i for i in 0..g.first.len()]
+            order.sort_by { a, b => match (v[g.first[a]], v[g.first[b]]) { (.Some(x), .Some(y)) => std.text.cmp(x, y), (.None, .Some(_)) => .Greater, (.Some(_), .None) => .Less, _ => .Equal } }
+            let places: Vec<u64> = Vec.filled(order.len(), 0)
+            for i in 0..order.len() { places[order[i]] = if v[g.first[order[i]]].is_none() { std.u64.MAX } else { i } }
+            [places[k] for k in g.of_row]
+        }
+    }
+    if way == .Down { for k in mut out { if k != std.u64.MAX { k = std.u64.MAX - 1 - k } } }
+    out
+}
+
+/// `order` sorted by the keys of its rows. Rows with equal keys keep their order.
+priv fn sort_rows_by(keys: [u64], move order: Vec<u64>) -> Vec<u64> {
+    let n = order.len()
+    let from: Vec<(u64, u64)> = [(keys[r], r) for r in order]
+    if n < 256 {
+        from.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+        return [p.1 for p in from]
+    }
+    // From the lowest byte to the highest, each time keeping the order of equal bytes.
+    let counts: Vec<u64> = Vec.filled(8 * 256, 0)
+    for p in from { for b in 0..8u64 { counts[b * 256 + (p.0 >> (b * 8) & 255)] += 1 } }
+    let to: Vec<(u64, u64)> = Vec.filled(n, (0, 0))
+    for b in 0..8u64 {
+        let shift = b * 8
+        // A byte that is the same everywhere sorts nothing.
+        if counts[b * 256 + (from[0].0 >> shift & 255)] == n { continue }
+        let starts: [u64; 256] = [0; 256]
+        let total: u64 = 0
+        for k in 0..256u64 {
+            starts[k] = total
+            total += counts[b * 256 + k]
+        }
+        for p in from {
+            let k = p.0 >> shift & 255
+            to[starts[k]] = p
+            starts[k] += 1
+        }
+        std.mem.swap(mut from, mut to)
+    }
+    [p.1 for p in from]
+}

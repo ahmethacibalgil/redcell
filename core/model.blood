@@ -125,15 +125,17 @@ pub fn train_wide(t: Table, o: Training) -> Model needs { std.tasks.Tasks } fail
 /// The place of each row's class in `classes`.
 priv fn class_numbers(t: Table, name: str, classes: [str]) -> Vec<u64> fails { Error } {
     let d = t.data(name)?
-    let out: Vec<u64> = []
-    for r in 0..d.len() {
+    let g = group_cells(d)
+    // Groups come in the order of their first rows, so the first misfit is the first bad row.
+    let places: Vec<u64> = []
+    for r in g.first {
         let s = plain(d.at(r))
         let at: Option<u64> = .None
         for k in 0..classes.len() { if classes[k] == s { at = .Some(k) } }
         let .Some(k) = at else { fail .BadCell { name: name.clone(), row: r } }
-        out.push(k)
+        places.push(k)
     }
-    out
+    [places[k] for k in g.of_row]
 }
 
 /// One row of chances per row of the table, in the order of `classes`. Or one amount per row.

@@ -80,7 +80,8 @@ priv fn line_chances(m: Lines, x: [f64]) -> Vec<f64> {
         return [sigmoid(-z), sigmoid(z)]
     }
     let z = [lines_at(m, x, o) for o in 0..m.shifts.len()]
-    let top = quantile(z, 1.0)
+    let top = z[0]
+    for v in z { top = std.f64.max(top, v) }
     let total: f64 = 0.0
     for v in mut z {
         v = std.f64.exp(v - top)
@@ -107,6 +108,7 @@ priv fn fit_logistic(x: Matrix, y: [u64], classes: u64, alpha: f64) -> Lines fai
     let (p, wide) = (x.cols, x.cols + 1)
     let n = outputs * wide
     if n > MOST_WEIGHTS { fail .TooWide { weights: n } }
+    if outputs == 1 { return fit_two_classes(x, y, alpha)? }
     let m = Lines { weights: Matrix { rows: outputs, cols: p, data: Vec.filled(outputs * p, 0.0) }, shifts: Vec.filled(outputs, 0.0) }
     let now = surprise(m, x, y, alpha)
     for _ in 0..100u64 {
@@ -160,4 +162,82 @@ priv fn fit_logistic(x: Matrix, y: [u64], classes: u64, alpha: f64) -> Lines fai
         if !is_better { break }
     }
     m
+}
+
+/// How sure two classes are at each row: the chance of the second class goes into `chances`.
+/// Gives the same number as `surprise`.
+priv fn surprise_of_two(w: [f64], wide_x: [f64], y: [u64], alpha: f64, mut chances: Vec<f64>) -> f64 {
+    let wide = w.len()
+    let total: f64 = 0.0
+    for i in 0..wide - 1 { total += alpha * w[i] * w[i] / 2.0 }
+    for r in 0..y.len() {
+        let row = wide_x[r * wide..(r + 1) * wide]
+        let z = w[wide - 1]
+        for i in 0..wide - 1 { z += w[i] * row[i] }
+        // One power gives the chances of both classes, and neither loses digits.
+        let e = std.f64.exp(-std.f64.abs(z))
+        let (large, small) = (1.0 / (1.0 + e), e / (1.0 + e))
+        let is_up = z >= 0.0
+        chances[r] = if is_up { large } else { small }
+        total -= std.f64.ln(std.f64.max(if (y[r] == 1) == is_up { large } else { small }, 1e-300))
+    }
+    total
+}
+
+/// `fit_logistic` for two classes, which share one output. Nothing is allocated per row.
+priv fn fit_two_classes(x: Matrix, y: [u64], alpha: f64) -> Lines fails { Error } {
+    let (p, wide) = (x.cols, x.cols + 1)
+    // Every row gets a 1 at its end, for the shift.
+    let wide_x = Vec.with_capacity<f64>(x.rows * wide)
+    for r in 0..x.rows {
+        for v in x.row(r) { wide_x.push(v) }
+        wide_x.push(1.0)
+    }
+    let w: Vec<f64> = Vec.filled(wide, 0.0)
+    let chances: Vec<f64> = Vec.filled(x.rows, 0.0)
+    let tried_chances = chances.clone()
+    let now = surprise_of_two(w, wide_x, y, alpha, mut chances)
+    for _ in 0..100u64 {
+        let slope: Vec<f64> = Vec.filled(wide, 0.0)
+        // Only the half below the diagonal, as the other one is its mirror and `solve` does not read it.
+        let bend: Vec<f64> = Vec.filled(wide * wide, 0.0)
+        for r in 0..x.rows {
+            let row = wide_x[r * wide..(r + 1) * wide]
+            let q = chances[r]
+            let miss = q - (if y[r] == 1 { 1.0 } else { 0.0 })
+            let weight = q * (1.0 - q)
+            for i in 0..wide {
+                slope[i] += miss * row[i]
+                let part = weight * row[i]
+                if part == 0.0 { continue }
+                let line = bend.slice_mut(i * wide, i * wide + i + 1)
+                for j in 0..i + 1 { line[j] += part * row[j] }
+            }
+        }
+        for i in 0..p {
+            slope[i] += alpha * w[i]
+            bend[i * wide + i] += alpha
+        }
+        bend[p * wide + p] += 1e-9 * x.rows.to_f64()
+        let steepest: f64 = 0.0
+        for g in slope { steepest = std.f64.max(steepest, std.f64.abs(g)) }
+        if steepest < 1e-9 * x.rows.to_f64() { break }
+        solve(mut bend, mut slope)?
+        let step: f64 = 1.0
+        let is_better = for _ in 0..40u64 {
+            let tried = [w[i] - step * slope[i] for i in 0..wide]
+            let next_value = surprise_of_two(tried, wide_x, y, alpha, mut tried_chances)
+            if next_value < now {
+                now = next_value
+                w = move tried
+                std.mem.swap(mut chances, mut tried_chances)
+                break true
+            }
+            step /= 2.0
+        } else { false }
+        if !is_better { break }
+    }
+    let shift = w[p]
+    w.truncate(p)
+    Lines { weights: Matrix { rows: 1, cols: p, data: w }, shifts: [shift] }
 }

@@ -135,11 +135,16 @@ pub fn Recipe.apply(r: Recipe, t: Table) -> Matrix fails { Error } {
             }
             at += 1
         } else {
-            for i in 0..t.rows {
-                if d.is_missing(i) { continue }
-                let s = plain(d.at(i))
-                for k in 0..rule.values.len() { if rule.values[k] == s { data[i * width + at + k] = 1.0 } }
+            let g = group_cells(d)
+            // The new column of each group. One past the last stands for none.
+            let none = rule.values.len()
+            let places: Vec<u64> = Vec.filled(g.first.len(), none)
+            for j in 0..g.first.len() {
+                if d.is_missing(g.first[j]) { continue }
+                let s = plain(d.at(g.first[j]))
+                for k in 0..none { if rule.values[k] == s { places[j] = k } }
             }
+            for i in 0..t.rows { if places[g.of_row[i]] != none { data[i * width + at + places[g.of_row[i]]] = 1.0 } }
             at += rule.values.len()
         }
     }

@@ -26,14 +26,10 @@ namespace redcell
 priv struct Goal { classes: u64, y: Vec<f64> }
 
 priv fn node_value(goal: Goal, rows: [u64]) -> Vec<f64> {
-    let n = rows.len().to_f64()
-    if goal.classes == 0 {
-        let v = [goal.y[r] for r in rows]
-        return [mean(v)]
-    }
+    if goal.classes == 0 { return [mean([goal.y[r] for r in rows])] }
     let out: Vec<f64> = Vec.filled(goal.classes, 0.0)
     for r in rows { out[goal.y[r].to_u64()] += 1.0 }
-    [c / n for c in out]
+    [c / rows.len().to_f64() for c in out]
 }
 
 priv fn is_pure(goal: Goal, rows: [u64]) -> bool {
@@ -47,23 +43,27 @@ priv struct Sorted {
     keys: Vec<Vec<u64>>
     /// Per feature: the key of each row.
     of_row: Vec<Vec<u64>>
+    /// Per feature: the number at each place.
+    values: Vec<Vec<f64>>
 }
 
 priv const ROW: u64 = 0xffffffff
 
 priv fn sort_rows(x: Matrix) -> Sorted {
-    let out = Sorted { keys: [], of_row: [] }
+    let out = Sorted { keys: [], of_row: [], values: [] }
     for f in 0..x.cols {
-        let order: Vec<(f64, u64)> = [(x.at(r, f), r) for r in 0..x.rows]
-        order.sort_unstable_by { a, b => compare(a.0, b.0) }
-        let place: u64 = 0
+        let column = [x.at(r, f) for r in 0..x.rows]
+        let order = sort_rows_by([rank_of(v) for v in column], [r for r in 0..x.rows])
+        let values: Vec<f64> = []
         let of_row: Vec<u64> = Vec.filled(x.rows, 0)
-        for i in 0..order.len() {
-            if i > 0 && order[i].0 != order[i - 1].0 { place += 1 }
-            of_row[order[i].1] = place << 32 | order[i].1
+        let keys = Vec.with_capacity<u64>(x.rows)
+        for r in order {
+            if values.is_empty() || column[r] != values[values.len() - 1] { values.push(column[r]) }
+            let key = values.len() - 1 << 32 | r
+            of_row[r] = key
+            keys.push(key)
         }
-        let keys = of_row.clone()
-        keys.sort_unstable()
+        out.values.push(move values)
         out.keys.push(move keys)
         out.of_row.push(move of_row)
     }
@@ -83,42 +83,26 @@ priv fn keys_of(s: Sorted, f: u64, rows: [u64], times: [u64]) -> Vec<u64> {
     out
 }
 
-/// The best question over the chosen features, as (feature, cut).
+/// The best question over the chosen features, as (feature, cut), for amounts.
 priv fn best_cut(x: Matrix, s: Sorted, goal: Goal, rows: [u64], times: [u64], features: [u64], leaf: u64) -> Option<(u64, f64)> {
     let n = rows.len()
-    let kinds = std.num.max(goal.classes, 1)
-    let middle = if goal.classes == 0 { node_value(goal, rows)[0] } else { 0.0 }
+    let middle = node_value(goal, rows)[0]
     // Amounts are measured from their mean in units of the largest distance, so that no square is too large or too small.
     let unit: f64 = 0.0
-    if goal.classes == 0 { for r in rows { unit = std.f64.max(unit, std.f64.abs(goal.y[r] - middle)) } }
+    for r in rows { unit = std.f64.max(unit, std.f64.abs(goal.y[r] - middle)) }
     if unit == 0.0 { unit = 1.0 }
-    let whole: Vec<f64> = Vec.filled(kinds, 0.0)
-    for r in rows { if goal.classes == 0 { whole[0] += (goal.y[r] - middle) / unit } else { whole[goal.y[r].to_u64()] += 1.0 } }
-    let whole_squares: f64 = 0.0
-    for w in whole { whole_squares += w * w }
+    let whole: f64 = 0.0
+    for r in rows { whole += (goal.y[r] - middle) / unit }
     let best = -std.f64.INFINITY
     let found: Option<(u64, f64)> = .None
     for f in features {
         let order = keys_of(s, f, rows, times)
-        let low: Vec<f64> = Vec.filled(kinds, 0.0)
-        // The squares of what lies on each side, summed over the classes.
-        let (a, b): (f64, f64) = (0.0, whole_squares)
+        let low: f64 = 0.0
         for i in 0..n - 1 {
-            let y = goal.y[order[i] & ROW]
-            if goal.classes == 0 {
-                low[0] += (y - middle) / unit
-                a = low[0] * low[0]
-                b = (whole[0] - low[0]) * (whole[0] - low[0])
-            } else {
-                // One row moves from the upper side to the lower. Counts are whole, so nothing is rounded.
-                let k = y.to_u64()
-                a += 2.0 * low[k] + 1.0
-                b -= 2.0 * (whole[k] - low[k]) - 1.0
-                low[k] += 1.0
-            }
+            low += (goal.y[order[i] & ROW] - middle) / unit
             if order[i] >> 32 == order[i + 1] >> 32 || i + 1 < leaf || n - i - 1 < leaf { continue }
             // The larger this is, the less the two sides are mixed.
-            let score = a / (i + 1).to_f64() + b / (n - i - 1).to_f64()
+            let score = low * low / (i + 1).to_f64() + (whole - low) * (whole - low) / (n - i - 1).to_f64()
             if score > best + 1e-12 * std.f64.abs(best) || found.is_none() {
                 best = score
                 let (under, over) = (x.at(order[i] & ROW, f), x.at(order[i + 1] & ROW, f))
@@ -132,6 +116,7 @@ priv fn best_cut(x: Matrix, s: Sorted, goal: Goal, rows: [u64], times: [u64], fe
 }
 
 priv fn grow(x: Matrix, s: Sorted, goal: Goal, move start: Vec<u64>, g: Growth) -> Tree {
+    if goal.classes > 0 { return grow_classes(x, s, goal, start, g) }
     let state = g.seed
     let times: Vec<u64> = Vec.filled(x.rows, 0)
     let nodes: Vec<Node> = [Node { value: node_value(goal, start) }]
@@ -163,6 +148,143 @@ priv fn grow(x: Matrix, s: Sorted, goal: Goal, move start: Vec<u64>, g: Growth) 
         nodes.push(Node { value: node_value(goal, high) })
         nodes[at].feature = cut.0
         nodes[at].cut = cut.1
+        nodes[at].left = left
+        nodes[at].right = left + 1
+        open.push((left, depth + 1, move low))
+        open.push((left + 1, depth + 1, move high))
+    }
+    Tree { nodes }
+}
+
+/// Memory that the search for a cut uses again and again.
+priv struct Room { order: Vec<u64>, low: Vec<u64>, tally: Vec<u64> }
+
+/// The best cut so far: the higher the score, the less the two sides are mixed.
+@derive(Copy) priv struct Cut { score: f64, feature: u64, at: f64 }
+
+/// What is asked at one node: its different rows, how many of each class they stand for, and how many in all.
+priv struct Crowd { rows: Vec<u64>, counts: Vec<u64>, total: u64 }
+
+priv fn Crowd.shares(c: Crowd) -> Vec<f64> { [k.to_f64() / c.total.to_f64() for k in c.counts] }
+
+/// Takes the cut between two neighbouring places if it is better than the best one so far.
+@inline priv fn weigh(mut best: Option<Cut>, a: u64, b: u64, under: u64, over: u64, f: u64, low: f64, high: f64) {
+    let score = a.to_f64() / under.to_f64() + b.to_f64() / over.to_f64()
+    if best is .Some(c) { if !(score > c.score + 1e-12 * std.f64.abs(c.score)) { return } }
+    let cut = low / 2.0 + high / 2.0
+    // Rounding must not move the upper value to the lower side.
+    best = .Some(Cut { score, feature: f, at: if cut >= high { low } else { cut } })
+}
+
+/// `best_cut` for classes. A row that was drawn `times` times is looked at once. All counts are whole, so the
+/// order in which rows are added up does not matter.
+priv fn best_class_cut(s: Sorted, y: [u64], c: Crowd, times: [u64], is_here: [bool], features: [u64], leaf: u64, mut room: Room) -> Option<Cut> {
+    let kinds = c.counts.len()
+    let best: Option<Cut> = .None
+    let squares: u64 = 0
+    for k in c.counts { squares += k * k }
+    for f in features {
+        let values: [f64] = s.values[f]
+        let of_row: [u64] = s.of_row[f]
+        for k in mut room.low { k = 0 }
+        // `a` and `b` are the squares of the counts on the lower and the upper side, summed over the classes.
+        let (a, b, under) = (0u64, squares, 0u64)
+        if values.len() * kinds <= c.rows.len() {
+            // Few different numbers: count the classes at each place instead of sorting the rows.
+            room.tally.clear()
+            for _ in 0..values.len() * kinds { room.tally.push(0) }
+            for r in c.rows { room.tally[(of_row[r] >> 32) * kinds + y[r]] += times[r] }
+            let last: Option<u64> = .None
+            for place in 0..values.len() {
+                let here = room.tally[place * kinds..(place + 1) * kinds]
+                let n: u64 = 0
+                for k in here { n += k }
+                if n == 0 { continue }
+                if last is .Some(before) { if under >= leaf && c.total - under >= leaf { weigh(mut best, a, b, under, c.total - under, f, values[before], values[place]) } }
+                last = .Some(place)
+                under += n
+                a = 0
+                b = 0
+                for k in 0..kinds {
+                    room.low[k] += here[k]
+                    a += room.low[k] * room.low[k]
+                    b += (c.counts[k] - room.low[k]) * (c.counts[k] - room.low[k])
+                }
+            }
+            continue
+        }
+        room.order.clear()
+        // Picking the rows out of all sorted rows is cheaper than sorting them, unless they are few.
+        if c.rows.len() * 8 > times.len() { for key in s.keys[f] { if is_here[key & ROW] { room.order.push(key) } } }
+        else {
+            for r in c.rows { room.order.push(of_row[r]) }
+            std.slice.sort_u64(mut room.order)
+        }
+        let order: [u64] = room.order
+        for i in 0..order.len() - 1 {
+            let r = order[i] & ROW
+            let (k, w) = (y[r], times[r])
+            // `w` rows of class `k` move from the upper side to the lower one.
+            a += w * (2 * room.low[k] + w)
+            b -= w * (2 * (c.counts[k] - room.low[k]) - w)
+            room.low[k] += w
+            under += w
+            let (place, next_place) = (order[i] >> 32, order[i + 1] >> 32)
+            if place == next_place || under < leaf || c.total - under < leaf { continue }
+            weigh(mut best, a, b, under, c.total - under, f, values[place], values[next_place])
+        }
+    }
+    best
+}
+
+priv fn grow_classes(x: Matrix, s: Sorted, goal: Goal, start: [u64], g: Growth) -> Tree {
+    let state = g.seed
+    let y = [v.to_u64() for v in goal.y]
+    let times: Vec<u64> = Vec.filled(x.rows, 0)
+    for r in start { times[r] += 1 }
+    let is_here = Vec.filled(x.rows, false)
+    let room = Room { order: [], low: Vec.filled(goal.classes, 0), tally: [] }
+    let all = Crowd { rows: [r for r in 0..x.rows if times[r] > 0], counts: Vec.filled(goal.classes, 0), total: start.len() }
+    for r in all.rows { all.counts[y[r]] += times[r] }
+    let nodes: Vec<Node> = [Node { value: all.shares() }]
+    let open: Vec<(u64, u64, Crowd)> = [(0, 0, move all)]
+    while open.try_pop() is .Some((at, depth, c)) {
+        if (g.depth > 0 && depth >= g.depth) || c.total / 2 < g.leaf || c.total < 2 || c.counts.contains(c.total) { continue }
+        for r in c.rows { is_here[r] = true }
+        let features = [f for f in 0..x.cols]
+        let found: Option<Cut> = .None
+        if g.features < x.cols {
+            features = shuffled(x.cols, next(mut state))
+            found = best_class_cut(s, y, c, times, is_here, features[0..g.features], g.leaf, mut room)
+            // If none of the drawn features can split these rows, try the others one by one.
+            let i = g.features
+            while found.is_none() && i < x.cols {
+                found = best_class_cut(s, y, c, times, is_here, features[i..i + 1], g.leaf, mut room)
+                i += 1
+            }
+        } else {
+            found = best_class_cut(s, y, c, times, is_here, features, g.leaf, mut room)
+        }
+        for r in c.rows { is_here[r] = false }
+        let .Some(cut) = found else { continue }
+        let low = Crowd { rows: [], counts: Vec.filled(goal.classes, 0), total: 0 }
+        let high = Crowd { rows: [], counts: Vec.filled(goal.classes, 0), total: 0 }
+        for r in c.rows {
+            if x.at(r, cut.feature) <= cut.at {
+                low.rows.push(r)
+                low.counts[y[r]] += times[r]
+                low.total += times[r]
+            } else {
+                high.rows.push(r)
+                high.counts[y[r]] += times[r]
+                high.total += times[r]
+            }
+        }
+        let left = nodes.len()
+        nodes.push(Node { value: low.shares() })
+        nodes.push(Node { value: high.shares() })
+        nodes[at].feature = cut.feature
+        nodes[at].cut = cut.at
         nodes[at].left = left
         nodes[at].right = left + 1
         open.push((left, depth + 1, move low))

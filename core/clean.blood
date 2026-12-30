@@ -77,11 +77,8 @@ pub fn Table.drop_missing(t: Table, names: [str]) -> Table fails { Error } {
 
 /// The first of every set of rows that are equal in these columns. No names means all columns.
 pub fn Table.drop_repeats(t: Table, names: [str]) -> Table fails { Error } {
-    let gone = Set.new<u64>()
-    for r in t.repeats(names)? { gone.insert(r) }
-    let rows: Vec<Option<u64>> = []
-    for r in 0..t.rows { if !gone.contains(r) { rows.push(.Some(r)) } }
-    picked(t, rows)
+    let columns = if names.len() == 0 { [i for i in 0..t.columns.len()] } else { columns_at(t, names)? }
+    t.take(group_rows(t, columns).first)?
 }
 
 /// What goes into the missing cells of a column.
@@ -273,32 +270,12 @@ pub fn Table.sort(t: Table, by: [(str, Way)]) -> Table fails { Error } {
     let keys: Vec<(u64, Way)> = []
     for b in by { keys.push((column_at(t, b.0)?, b.1)) }
     let order = [i for i in 0..t.rows]
-    order.sort_by { a, b =>
-        let result = Ordering.Equal
-        for k in keys {
-            let d = t.columns[k.0].data
-            result = match (d.is_missing(a), d.is_missing(b)) {
-                (true, true) => .Equal
-                (true, false) => .Greater
-                (false, true) => .Less
-                (false, false) => {
-                    let o = compare_cells(d, a, b)
-                    if k.1 == .Up { o } else { o.reverse() }
-                }
-            }
-            if result != .Equal { break }
-        }
-        result
+    // The last column first: every later pass keeps the order of what is equal to it.
+    for q in 0..keys.len() {
+        let (c, way) = keys[keys.len() - 1 - q]
+        order = sort_rows_by(sort_keys(t.columns[c].data, way), move order)
     }
     t.take(order)?
-}
-
-priv fn compare_cells(d: Data, a: u64, b: u64) -> Ordering {
-    match d {
-        .Numbers(v) => compare(v[a], v[b])
-        .Texts(v) => match (v[a], v[b]) { (.Some(x), .Some(y)) => std.text.cmp(x, y), _ => .Equal }
-        .Flags(v) => compare(if v[a] ?? false { 1.0 } else { 0.0 }, if v[b] ?? false { 1.0 } else { 0.0 })
-    }
 }
 
 /// The rows of `other` below the rows of `t`. Both need the same columns, in any order.

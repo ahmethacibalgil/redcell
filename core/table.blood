@@ -80,16 +80,6 @@ priv fn number_text(x: f64) -> str {
     if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { s }
 }
 
-/// Equal cells, and no others, have equal keys.
-priv fn key_of(c: Cell) -> str {
-    match c {
-        .Missing => "m"
-        .Number(x) => "n${x + 0.0}"
-        .Text(s) => "t${s}"
-        .Flag(b) => if b { "f1" } else { "f0" }
-    }
-}
-
 pub fn Table.new() -> Table { Table {} }
 
 pub fn Table.rows(t: Table) -> u64 { t.rows }
@@ -160,33 +150,23 @@ priv fn picked(t: Table, places: [Option<u64>]) -> Table {
 
 /// These rows, in this order.
 pub fn Table.take(t: Table, rows: [u64]) -> Table fails { Error } {
-    let places: Vec<Option<u64>> = []
-    for r in rows {
-        if r >= t.rows { fail .Shape { expected: t.rows, actual: r } }
-        places.push(.Some(r))
+    for r in rows { if r >= t.rows { fail .Shape { expected: t.rows, actual: r } } }
+    let columns: Vec<Column> = []
+    for c in t.columns {
+        let data: Data = match c.data {
+            .Numbers(v) => .Numbers([v[r] for r in rows])
+            .Texts(v) => .Texts([v[r].clone() for r in rows])
+            .Flags(v) => .Flags([v[r] for r in rows])
+        }
+        columns.push(Column { name: c.name.clone(), data })
     }
-    picked(t, places)
+    Table { columns, rows: rows.len() }
 }
 
 priv fn span(t: Table, from: u64, to: u64) -> Table {
     let places: Vec<Option<u64>> = []
     for r in from..to { places.push(.Some(r)) }
     picked(t, places)
-}
-
-/// One text per row that is equal for rows with equal cells in these columns.
-priv fn row_keys(t: Table, columns: [u64]) -> Vec<str> {
-    let out: Vec<str> = []
-    for r in 0..t.rows {
-        let key = ""
-        for c in columns {
-            let k = key_of(t.columns[c].data.at(r))
-            // The length keeps ("ab", "c") apart from ("a", "bc").
-            key.push("${k.len()}:${k}")
-        }
-        out.push(move key)
-    }
-    out
 }
 
 priv fn columns_at(t: Table, names: [str]) -> Vec<u64> fails { Error } {

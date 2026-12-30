@@ -125,7 +125,18 @@ pub fn Table.describe(t: Table) -> Table fails { Error } {
         let .Numbers(v) = c.data else { continue }
         let s = sorted(v)
         names.push(.Some(c.name.clone()))
-        let row: Vec<f64> = [s.len().to_f64(), mean(s), deviation(s), quantile_sorted(s, 0.0), quantile_sorted(s, 0.25), quantile_sorted(s, 0.5), quantile_sorted(s, 0.75), quantile_sorted(s, 1.0), skewness(s), kurtosis(s)]
+        let (n, middle) = (s.len().to_f64(), mean(s))
+        // The sums of the distances to the mean, to the powers 2, 3 and 4, in one pass.
+        let (squares, cubes, fourths) = (0.0f64, 0.0f64, 0.0f64)
+        for x in s {
+            let far = x - middle
+            let square = far * far
+            squares += square
+            cubes += square * far
+            fourths += square * far * far
+        }
+        let spread = if s.len() < 2 { std.f64.NAN } else { std.f64.sqrt(squares / (n - 1.0)) }
+        let row: Vec<f64> = [n, middle, spread, quantile_sorted(s, 0.0), quantile_sorted(s, 0.25), quantile_sorted(s, 0.5), quantile_sorted(s, 0.75), quantile_sorted(s, 1.0), lean(n, squares, cubes), tails(n, squares, fourths)]
         for i in 0..row.len() { stats[i].push(row[i]) }
     }
     let labels = ["count", "mean", "std", "min", "25%", "50%", "75%", "max", "skew", "kurtosis"]
@@ -167,18 +178,11 @@ pub fn Table.describe_texts(t: Table) -> Table fails { Error } {
 
 /// The different cells of a column and how often each occurs, most common first. Missing cells do not count.
 priv fn counted(d: Data) -> Vec<(Cell, u64)> {
-    let seen = Map.new<str, u64>()
+    let g = group_cells(d)
+    let times: Vec<u64> = Vec.filled(g.first.len(), 0)
+    for k in g.of_row { times[k] += 1 }
     let out: Vec<(Cell, u64)> = []
-    for i in 0..d.len() {
-        if d.is_missing(i) { continue }
-        let cell = d.at(i)
-        let key = key_of(cell)
-        if seen.lookup(key) is .Some(at) { out[at].1 += 1 }
-        else {
-            seen.insert(move key, out.len())
-            out.push((move cell, 1))
-        }
-    }
+    for k in 0..g.first.len() { if !d.is_missing(g.first[k]) { out.push((d.at(g.first[k]), times[k])) } }
     // The sort is stable, so a tie goes to the value seen first.
     out.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
     out
@@ -187,14 +191,7 @@ priv fn counted(d: Data) -> Vec<(Cell, u64)> {
 /// The different values of a column in the order they appear.
 pub fn Table.unique(t: Table, name: str) -> Vec<Cell> fails { Error } {
     let d = t.data(name)?
-    let seen = Set.new<str>()
-    let out: Vec<Cell> = []
-    for i in 0..d.len() {
-        if d.is_missing(i) { continue }
-        let cell = d.at(i)
-        if seen.insert(key_of(cell)) { out.push(move cell) }
-    }
-    out
+    [d.at(r) for r in group_cells(d).first if !d.is_missing(r)]
 }
 
 /// Each value of a column, how often it occurs and its share in percent, most common first.
@@ -280,9 +277,6 @@ pub fn Table.outliers(t: Table, name: str, reach: f64) -> Vec<u64> fails { Error
 /// The rows that repeat an earlier one in these columns. No names means all columns.
 pub fn Table.repeats(t: Table, names: [str]) -> Vec<u64> fails { Error } {
     let columns = if names.len() == 0 { [i for i in 0..t.columns.len()] } else { columns_at(t, names)? }
-    let seen = Set.new<str>()
-    let out: Vec<u64> = []
-    let keys = row_keys(t, columns)
-    for r in 0..keys.len() { if !seen.insert(keys[r].clone()) { out.push(r) } }
-    out
+    let g = group_rows(t, columns)
+    [r for r in 0..t.rows if g.first[g.of_row[r]] != r]
 }

@@ -11,15 +11,21 @@ pub fn Sum.name(s: Sum) -> str {
     }
 }
 
+/// What `summed` needs to tell values apart.
+priv fn ids_for(d: Data, s: Sum) -> Vec<u64> {
+    let long = LongTexts { places: Map.new<str, u64>() }
+    if s == .Distinct { codes(d, mut long) } else { [] }
+}
+
 /// NaN when the group has no number to work with, except that a count or a sum of nothing is 0.
-priv fn summed(d: Data, rows: [u64], s: Sum, name: str) -> f64 fails { Error } {
+priv fn summed(d: Data, ids: [u64], rows: [u64], s: Sum, name: str) -> f64 fails { Error } {
     if s == .Count || s == .Distinct {
-        let seen = Set.new<str>()
+        let seen = Set.new<u64>()
         let n: u64 = 0
         for r in rows {
             if d.is_missing(r) { continue }
             n += 1
-            if s == .Distinct { seen.insert(key_of(d.at(r))) }
+            if s == .Distinct { seen.insert(ids[r]) }
         }
         return if s == .Count { n.to_f64() } else { seen.len().to_f64() }
     }
@@ -39,8 +45,11 @@ priv fn summed(d: Data, rows: [u64], s: Sum, name: str) -> f64 fails { Error } {
         .Mean => mean(v)
         .Median => median(v)
         .Deviation => deviation(v)
-        .Least => quantile(v, 0.0)
-        .Most => quantile(v, 1.0)
+        .Least | .Most => {
+            let found = v[0]
+            for x in v { if (s == .Least && x < found) || (s == .Most && x > found) { found = x } }
+            found
+        }
         .First => v[0]
         .Last => v[v.len() - 1]
         .Total | .Count | .Distinct => total
@@ -49,16 +58,9 @@ priv fn summed(d: Data, rows: [u64], s: Sum, name: str) -> f64 fails { Error } {
 
 /// The rows of each group, in the order the groups first appear.
 priv fn grouped(t: Table, columns: [u64]) -> Vec<Vec<u64>> {
-    let seen = Map.new<str, u64>()
-    let out: Vec<Vec<u64>> = []
-    let keys = row_keys(t, columns)
-    for r in 0..keys.len() {
-        if seen.lookup(keys[r]) is .Some(g) { out[g].push(r) }
-        else {
-            seen.insert(keys[r].clone(), out.len())
-            out.push([r])
-        }
-    }
+    let g = group_rows(t, columns)
+    let out: Vec<Vec<u64>> = [[] for _ in g.first]
+    for r in 0..t.rows { out[g.of_row[r]].push(r) }
     out
 }
 
@@ -70,7 +72,8 @@ pub fn Table.group(t: Table, by: [str], sums: [(str, Sum)]) -> Table fails { Err
     for s in sums {
         let d = t.data(s.0)?
         let line: Vec<f64> = []
-        for g in groups { line.push(summed(d, g, s.1, s.0)?) }
+        let ids = ids_for(d, s.1)
+        for g in groups { line.push(summed(d, ids, g, s.1, s.0)?) }
         add(mut out, "${s.0} ${s.1.name()}", .Numbers(line))?
     }
     out
@@ -85,12 +88,13 @@ pub fn Table.pivot(t: Table, down: str, across: str, cells: str, sum: Sum) -> Ta
     let out = t.take([g[0] for g in groups])?.select([down.clone()])?
     let found = t.unique(across)?
     if heads.missing() > 0 { found.push(.Missing) }
+    let ids = ids_for(d, sum)
     for head in found {
         let line: Vec<f64> = []
         for g in groups {
             let rows: Vec<u64> = []
             for r in g { if heads.at(r) == head { rows.push(r) } }
-            line.push(if rows.is_empty() { std.f64.NAN } else { summed(d, rows, sum, cells)? })
+            line.push(if rows.is_empty() { std.f64.NAN } else { summed(d, ids, rows, sum, cells)? })
         }
         add(mut out, if head is .Missing { "(missing)" } else { head.text() }, .Numbers(line))?
     }
@@ -139,30 +143,30 @@ pub fn Table.join(t: Table, other: Table, on: [str], join: Join) -> Table fails 
         // Without a value the kind of a column says nothing.
         if !is_same && t.columns[mine[i]].data.missing() < t.rows && other.columns[theirs[i]].data.missing() < other.rows { fail .WrongKind { name: on[i].clone(), needed: kind } }
     }
-    let index = Map.new<str, u64>()
-    let lists: Vec<Vec<u64>> = [[]]
-    let their_keys = row_keys(other, theirs)
-    for r in 0..other.rows {
-        if lacks(other, theirs, r) { continue }
-        if index.lookup(their_keys[r]) is .Some(k) { lists[k].push(r) }
-        else {
-            index.insert(their_keys[r].clone(), lists.len())
-            lists.push([r])
-        }
+    // The rows of both tables are grouped together: first mine, then theirs.
+    let shared: Vec<Vec<u64>> = []
+    for i in 0..on.len() {
+        let long = LongTexts { places: Map.new<str, u64>() }
+        let both_codes = codes(t.columns[mine[i]].data, mut long)
+        for code in codes(other.columns[theirs[i]].data, mut long) { both_codes.push(code) }
+        shared.push(move both_codes)
     }
+    let g = group_codes(shared, t.rows + other.rows)
+    // The rows of the second table in each group.
+    let lists: Vec<Vec<u64>> = [[] for _ in g.first]
+    for r in 0..other.rows { if !lacks(other, theirs, r) { lists[g.of_row[t.rows + r]].push(r) } }
     let left: Vec<Option<u64>> = []
     let right: Vec<Option<u64>> = []
     let used = Vec.filled(other.rows, false)
-    let my_keys = row_keys(t, mine)
     for r in 0..t.rows {
-        // The first list is empty and stands for no match.
-        let k = if lacks(t, mine, r) { 0u64 } else { index.lookup(my_keys[r]) ?? 0 }
-        for f in lists[k] {
+        let k = g.of_row[r]
+        let is_alone = lacks(t, mine, r) || lists[k].is_empty()
+        if !is_alone { for f in lists[k] {
             left.push(.Some(r))
             right.push(.Some(f))
             used[f] = true
-        }
-        if k == 0 && join != .Both {
+        } }
+        if is_alone && join != .Both {
             left.push(.Some(r))
             right.push(.None)
         }

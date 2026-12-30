@@ -11,7 +11,7 @@ f = pd.DataFrame({"a": r.normal(size=n).round(5), "b": r.exponential(size=n).rou
 f["label"] = np.where(f.a - f.b + r.normal(size=n) > 0, "yes", "no")
 if not os.path.exists("bench.csv") or sum(1 for _ in open("bench.csv", "rb")) != n + 1: f.to_csv("bench.csv", index=False)
 def lap(name, work):
-    s = time.perf_counter(); x = work(); print(f"{name}: {1000 * (time.perf_counter() - s):.0f} ms"); return x
+    s = time.perf_counter(); x = work(); print(f"{name}: {1000 * (time.perf_counter() - s):.1f} ms"); return x
 t = lap("read", lambda: pd.read_csv("bench.csv"))
 lap("describe", t.describe)
 lap("group", lambda: t.groupby("city").agg(a=("a", "mean"), b=("b", "median")))

@@ -91,7 +91,70 @@ pub fn deviation(v: [f64]) -> f64 {
 }
 
 /// The value below which this share of the numbers lies, on a straight line between neighbours.
-pub fn quantile(v: [f64], share: f64) -> f64 { quantile_sorted(sorted(v), share) }
+pub fn quantile(v: [f64], share: f64) -> f64 {
+    let own = present(v)
+    let n = own.len()
+    if n == 0 || !(share >= 0.0 && share <= 1.0) { return std.f64.NAN }
+    put_in_place(mut own, 0, n, std.f64.floor(share * (n - 1).to_f64()).to_u64())
+    quantile_placed(own, share)
+}
+
+/// `quantile_sorted` for numbers of which only the one at the quantile's place is where sorting would put it, with
+/// none above it before it and none below it after it.
+priv fn quantile_placed(v: [f64], share: f64) -> f64 {
+    let at = share * (v.len() - 1).to_f64()
+    let low = std.f64.floor(at).to_u64()
+    if at == low.to_f64() { return v[low] }
+    let above = std.f64.INFINITY
+    for x in v[low + 1..] { above = if x < above { x } else { above } }
+    between(v[low], above, at - low.to_f64())
+}
+
+/// Moves the numbers from `from` up to `to` so that the one at `k` is where sorting would put it, with none above it
+/// before it and none below it after it. There must be no NaN.
+priv fn put_in_place(mut v: Vec<f64>, from: u64, to: u64, k: u64) {
+    let (low, high) = (from, to)
+    let state: u64 = 1
+    for _ in 0..64u64 {
+        if high - low < 24 { break }
+        // The middle one of nine drawn numbers splits the rest in halves, more or less.
+        let drawn: [f64; 9] = [0.0; 9]
+        for i in 0..9u64 { drawn[i] = v[low + next(mut state) % (high - low)] }
+        drawn.sort_unstable_by { a, b => compare(a, b) }
+        let part = v.slice_mut(low, high)
+        let less = low + gather_below(mut part, drawn[4], false)
+        if k < less {
+            high = less
+            continue
+        }
+        // Those that are equal to it need no more work.
+        let rest = v.slice_mut(less, high)
+        let equal = less + gather_below(mut rest, drawn[4], true)
+        if k < equal { return }
+        low = equal
+    }
+    // Few are left, or luck was very bad.
+    std.slice.sort_f64(mut v.slice_mut(low, high))
+}
+
+/// Moves the numbers below the pivot to the front, or also those equal to it, and says how many there are. There is no
+/// `if` for the processor to guess wrong.
+@overflow(wrap) priv fn gather_below(mut v: [f64], pivot: f64, or_equal: bool) -> u64 {
+    let n: u64 = 0
+    if or_equal { for i in 0..v.len() {
+        let x = v[i]
+        v[i] = v[n]
+        v[n] = x
+        n += if x <= pivot { 1 } else { 0 }
+    } }
+    else { for i in 0..v.len() {
+        let x = v[i]
+        v[i] = v[n]
+        v[n] = x
+        n += if x < pivot { 1 } else { 0 }
+    } }
+    n
+}
 
 priv fn quantile_sorted(v: [f64], share: f64) -> f64 {
     if v.len() == 0 || !(share >= 0.0 && share <= 1.0) { return std.f64.NAN }
@@ -99,9 +162,13 @@ priv fn quantile_sorted(v: [f64], share: f64) -> f64 {
     let low = std.f64.floor(at).to_u64()
     let high = std.num.min(low + 1, v.len() - 1)
     let part = at - low.to_f64()
-    if part == 0.0 || v[low] == v[high] { return v[low] }
-    let gap = v[high] - v[low]
-    if std.f64.is_finite(gap) { v[low] + gap * part } else { v[low] * (1.0 - part) + v[high] * part }
+    if part == 0.0 { v[low] } else { between(v[low], v[high], part) }
+}
+
+priv fn between(a: f64, b: f64, part: f64) -> f64 {
+    if a == b { return a }
+    let gap = b - a
+    if std.f64.is_finite(gap) { a + gap * part } else { a * (1.0 - part) + b * part }
 }
 
 pub fn median(v: [f64]) -> f64 { quantile(v, 0.5) }
@@ -149,18 +216,51 @@ pub fn correlation(a: [f64], b: [f64]) -> f64 fails { Error } {
     if a.len() != b.len() { fail .Shape { expected: a.len(), actual: b.len() } }
     let (x, y) = both(a, b)
     if x.len() < 2 { return std.f64.NAN }
-    let (mx, my) = (mean(x), mean(y))
-    // In units of the spread, so that neither tiny nor huge numbers are lost.
-    let (ux, uy) = (spread(x), spread(y))
-    if !(ux > 0.0 && uy > 0.0) { return std.f64.NAN }
-    let (sxy, sxx, syy): (f64, f64, f64) = (0.0, 0.0, 0.0)
-    for i in 0..x.len() {
-        let (dx, dy) = ((x[i] - mx) / ux, (y[i] - my) / uy)
-        sxy += dx * dy
-        sxx += dx * dx
-        syy += dy * dy
+    product(evened(x), evened(y))
+}
+
+/// The distances to the mean, made so long that their squares add up to 1. All NaN without any distance.
+priv fn evened(v: [f64]) -> Vec<f64> {
+    if v.len() < 2 { return Vec.filled(v.len(), std.f64.NAN) }
+    let m = mean(v)
+    // Whole units first, so that neither tiny nor huge numbers are lost.
+    let unit: f64 = 0.0
+    for x in v { unit = std.f64.max(unit, std.f64.abs(x - m)) }
+    if !(unit > 0.0 && std.f64.is_finite(unit)) { return Vec.filled(v.len(), std.f64.NAN) }
+    let out = [(x - m) / unit for x in v]
+    let size = std.f64.sqrt(sum_of_products(out, out))
+    for x in mut out { x /= size }
+    out
+}
+
+/// The correlation of two evened columns.
+priv fn product(x: [f64], y: [f64]) -> f64 {
+    let sum = sum_of_products(x, y)
+    if x.is_empty() || sum != sum { std.f64.NAN } else { std.f64.clamp(sum, -1.0, 1.0) }
+}
+
+priv fn sum_of_products(x: [f64], y: [f64]) -> f64 {
+    let n = std.num.min(x.len(), y.len())
+    let a: simd<f64, 4> = std.simd.f64x4.splat(0.0)
+    let b: simd<f64, 4> = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0
+    while n - i >= 8 {
+        a = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x, i), std.simd.f64x4.load_slice(y, i), a)
+        b = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x, i + 4), std.simd.f64x4.load_slice(y, i + 4), b)
+        i += 8
     }
-    std.f64.clamp(sxy / (std.f64.sqrt(sxx) * std.f64.sqrt(syy)), -1.0, 1.0)
+    let total: f64 = std.simd.f64x4.reduce_add(a + b)
+    while i < n {
+        total += x[i] * y[i]
+        i += 1
+    }
+    total
+}
+
+priv fn count_gaps(v: [f64]) -> u64 {
+    let n: u64 = 0
+    for x in v { n += if x != x { 1 } else { 0 } }
+    n
 }
 
 priv fn both(a: [f64], b: [f64]) -> (Vec<f64>, Vec<f64>) {

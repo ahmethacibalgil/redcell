@@ -45,7 +45,7 @@ pub fn Data.missing(d: Data) -> u64 {
 }
 
 /// The cells at these places, in this order. `.None` gives a missing cell.
-priv fn Data.pick(d: Data, places: [Option<u64>]) -> Data {
+priv fn pick(d: Data, places: [Option<u64>]) -> Data {
     match d {
         .Numbers(v) => {
             let out: Vec<f64> = []
@@ -144,7 +144,7 @@ pub fn Table.numbers(t: Table, name: str) -> Vec<f64> fails { Error } {
 
 priv fn picked(t: Table, places: [Option<u64>]) -> Table {
     let columns: Vec<Column> = []
-    for c in t.columns { columns.push(Column { name: c.name.clone(), data: c.data.pick(places) }) }
+    for c in t.columns { columns.push(Column { name: c.name.clone(), data: pick(c.data, places) }) }
     Table { columns, rows: places.len() }
 }
 

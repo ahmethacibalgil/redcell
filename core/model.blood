@@ -143,25 +143,31 @@ pub fn Model.raw(m: Model, t: Table) -> Matrix fails { Error } {
     let x = m.recipe.apply(t)?
     let width = std.num.max(m.classes.len(), 1)
     let data: Vec<f64> = []
-    let nearby: Option<Nearby> = if m.fitted is .Near { x: known, .. } { .Some(nearby_of(known)) } else { .None }
-    let best: Vec<(f64, u64)> = []
-    let open: Vec<(f64, u64)> = []
-    for r in 0..x.rows {
-        let row = x.row(r)
-        let said: Vec<f64> = match m.fitted {
-            .Lines(l) => if m.classes.is_empty() { [lines_at(l, row, 0)] } else { line_chances(l, row) }
-            .Near { count, y, .. } => {
-                if nearby is .Some(tree) { nearest(tree, row, count, mut best, mut open) }
-                vote(best, y, m.classes.len())
-            }
-            .Trees(trees) => trees_say(trees, row)
-            .Boosted(b) => if m.classes.is_empty() { boosted_at(b, row) } else { chances_of(boosted_at(b, row)) }
+    match m.fitted {
+        .Trees(trees) => {
+            data = Vec.filled(x.rows * width, 0.0)
+            walk(trees, x, 1.0, width, mut data)
+            for v in mut data { v /= trees.len().to_f64() }
         }
-        for v in said {
-            if !std.f64.is_finite(v) { fail .NonFinite { row: r } }
-            data.push(v)
+        .Boosted(b) => {
+            let outputs = b.base.len()
+            let said: Vec<f64> = Vec.with_capacity(x.rows * outputs)
+            for _ in 0..x.rows { for v in b.base { said.push(v) } }
+            walk(b.trees, x, b.rate, outputs, mut said)
+            if m.classes.is_empty() { data = move said } else { for r in 0..x.rows { for v in chances_of(said[r * outputs..(r + 1) * outputs]) { data.push(v) } } }
+        }
+        .Lines(l) => for r in 0..x.rows { if m.classes.is_empty() { data.push(lines_at(l, x.row(r), 0)) } else { for v in line_chances(l, x.row(r)) { data.push(v) } } }
+        .Near { count, x: known, y } => {
+            let tree = nearby_of(known)
+            let best: Vec<(f64, u64)> = []
+            let open: Vec<(f64, u64)> = []
+            for r in 0..x.rows {
+                nearest(tree, x.row(r), count, mut best, mut open)
+                for v in vote(best, y, m.classes.len()) { data.push(v) }
+            }
         }
     }
+    for i in 0..data.len() { if !std.f64.is_finite(data[i]) { fail .NonFinite { row: i / width } } }
     Matrix { rows: x.rows, cols: width, data }
 }
 

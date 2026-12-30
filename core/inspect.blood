@@ -123,12 +123,15 @@ pub fn Table.describe(t: Table) -> Table fails { Error } {
     let stats: Vec<Vec<f64>> = [[], [], [], [], [], [], [], [], [], []]
     for c in t.columns {
         let .Numbers(v) = c.data else { continue }
-        let s = sorted(v)
+        let s = present(v)
         names.push(.Some(c.name.clone()))
         let (n, middle) = (s.len().to_f64(), mean(s))
         // The sums of the distances to the mean, to the powers 2, 3 and 4, in one pass.
         let (drift, squares, cubes, fourths) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+        let (least, most) = (std.f64.INFINITY, -std.f64.INFINITY)
         for x in s {
+            if x < least { least = x }
+            if x > most { most = x }
             let far = x - middle
             let square = far * far
             drift += far
@@ -139,7 +142,22 @@ pub fn Table.describe(t: Table) -> Table fails { Error } {
         // What is left of the mean's own rounding.
         squares -= drift * drift / n
         let spread = if s.len() < 2 { std.f64.NAN } else { std.f64.sqrt(squares / (n - 1.0)) }
-        let row: Vec<f64> = [n, middle, spread, quantile_sorted(s, 0.0), quantile_sorted(s, 0.25), quantile_sorted(s, 0.5), quantile_sorted(s, 0.75), quantile_sorted(s, 1.0), lean(n, squares, cubes), tails(n, squares, fourths)]
+        // Each quartile leaves less to look at for the next.
+        let quarters: Vec<f64> = [std.f64.NAN, std.f64.NAN, std.f64.NAN]
+        if s.is_empty() {
+            least = std.f64.NAN
+            most = std.f64.NAN
+        }
+        else {
+            let places = [std.f64.floor(q * (s.len() - 1).to_f64()).to_u64() for q in [0.25f64, 0.5, 0.75]]
+            put_in_place(mut s, 0, s.len(), places[1])
+            quarters[1] = quantile_placed(s, 0.5)
+            put_in_place(mut s, 0, places[1] + 1, places[0])
+            quarters[0] = quantile_placed(s, 0.25)
+            put_in_place(mut s, places[1], s.len(), places[2])
+            quarters[2] = quantile_placed(s, 0.75)
+        }
+        let row: Vec<f64> = [n, middle, spread, least, quarters[0], quarters[1], quarters[2], most, lean(n, squares, cubes), tails(n, squares, fourths)]
         for i in 0..row.len() { stats[i].push(row[i]) }
     }
     let labels = ["count", "mean", "std", "min", "25%", "50%", "75%", "max", "skew", "kurtosis"]
@@ -255,18 +273,19 @@ pub fn Table.correlations(t: Table, link: Link) -> Table fails { Error } {
     for n in names { labels.push(.Some(n.clone())) }
     out.put(free_name(names, "column"), .Texts(labels))?
     // Ranks can be made once per column, unless missing cells leave different rows for each pair.
-    let is_whole = [present(c).len() == t.rows for c in columns]
-    let ready: Vec<Vec<f64>> = if link == .Ranked { [if is_whole[i] { ranks(columns[i]) } else { [] } for i in 0..columns.len()] } else { [] }
+    let is_whole = [count_gaps(c) == 0 for c in columns]
+    // Whole columns are measured once, and then each pair is one sum of products.
+    let ready: Vec<Vec<f64>> = [if !is_whole[i] { [] } else if link == .Ranked { evened(ranks(columns[i])) } else { evened(columns[i]) } for i in 0..columns.len()]
     let lines: Vec<Vec<f64>> = [Vec.filled(names.len(), std.f64.NAN) for _ in names]
     for i in 0..names.len() {
         for j in 0..i + 1 {
-            let link_of = match link {
+            let link_of = if is_whole[i] && is_whole[j] { product(ready[i], ready[j]) } else { match link {
                 .Straight => correlation(columns[i], columns[j])?
-                .Ranked => if is_whole[i] && is_whole[j] { correlation(ready[i], ready[j])? } else {
+                .Ranked => {
                     let (x, y) = both(columns[i], columns[j])
                     correlation(ranks(x), ranks(y))?
                 }
-            }
+            } }
             lines[i][j] = link_of
             lines[j][i] = link_of
         }

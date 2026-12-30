@@ -338,13 +338,3 @@ priv fn leaf_at(t: Tree, x: [f64]) -> u64 {
     while t.nodes[at].left != 0 { at = if x[t.nodes[at].feature] <= t.nodes[at].cut { t.nodes[at].left } else { t.nodes[at].right } }
     at
 }
-
-/// The mean of what the trees say.
-priv fn trees_say(trees: [Tree], x: [f64]) -> Vec<f64> {
-    let out: Vec<f64> = Vec.filled(trees[0].nodes[0].value.len(), 0.0)
-    for t in trees {
-        let at = leaf_at(t, x)
-        for k in 0..out.len() { out[k] += t.nodes[at].value[k] }
-    }
-    [v / trees.len().to_f64() for v in out]
-}

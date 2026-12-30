@@ -56,21 +56,71 @@ priv fn summed(d: Data, ids: [u64], rows: [u64], s: Sum, name: str) -> f64 fails
     }
 }
 
+/// `summed` for all groups in one pass, where that is possible: `of_row` tells the group of each row. A group without
+/// rows gets NaN. `.None` leaves the work to `summed`.
+priv fn sums_at_once(d: Data, of_row: [u64], groups: u64, s: Sum) -> Option<Vec<f64>> {
+    let .Numbers(v) = d else { return .None }
+    if s == .Median || s == .Deviation || s == .Distinct { return .None }
+    // What `mean` keeps, once per group: the sum, the digits it lost, and the count.
+    let totals: Vec<(f64, f64, f64)> = Vec.filled(groups, (0.0, 0.0, 0.0))
+    let ends: Vec<(f64, f64)> = Vec.filled(groups, (std.f64.NAN, std.f64.NAN))
+    let has_rows: Vec<bool> = Vec.filled(groups, false)
+    for r in 0..v.len() {
+        let k = of_row[r]
+        let x = v[r]
+        has_rows[k] = true
+        if x != x { continue }
+        let (total, lost, n) = totals[k]
+        if s == .Mean {
+            let next_total = total + x
+            let more = if std.f64.abs(total) >= std.f64.abs(x) { (total - next_total) + x } else { (x - next_total) + total }
+            totals[k] = (next_total, lost + more, n + 1.0)
+        } else { totals[k] = (total + x, 0.0, n + 1.0) }
+        // The first and the last value, or the least and the most.
+        let (a, b) = ends[k]
+        let is_order = s == .First || s == .Last
+        ends[k] = (if n == 0.0 || (!is_order && x < a) { x } else { a }, if n == 0.0 || is_order || x > b { x } else { b })
+    }
+    let out: Vec<f64> = []
+    for k in 0..groups {
+        let (total, lost, n) = totals[k]
+        // `mean` knows what to do with sums that are too large.
+        if s == .Mean && n > 0.0 && !std.f64.is_finite(total) { return .None }
+        out.push(if !has_rows[k] { std.f64.NAN } else { match s {
+            .Count => n
+            .Total => total
+            .Mean => if n == 0.0 { std.f64.NAN } else if ends[k].0 == ends[k].1 { ends[k].0 } else { (total + lost) / n }
+            .Least | .First => ends[k].0
+            _ => ends[k].1
+        } })
+    }
+    .Some(out)
+}
+
 /// The rows of each group, in the order the groups first appear.
 priv fn grouped(t: Table, columns: [u64]) -> Vec<Vec<u64>> {
-    let g = group_rows(t, columns)
+    lists_of(group_rows(t, columns))
+}
+
+priv fn lists_of(g: Groups) -> Vec<Vec<u64>> {
     let out: Vec<Vec<u64>> = [[] for _ in g.first]
-    for r in 0..t.rows { out[g.of_row[r]].push(r) }
+    for r in 0..g.of_row.len() { out[g.of_row[r]].push(r) }
     out
 }
 
 /// One row per different set of values in the `by` columns, with a column such as `price mean` for each sum.
 /// Rows with a missing value in `by` form their own group. No row is dropped silently.
 pub fn Table.group(t: Table, by: [str], sums: [(str, Sum)]) -> Table fails { Error } {
-    let groups = grouped(t, columns_at(t, by)?)
-    let out = t.take([g[0] for g in groups])?.select(by)?
+    let g = group_rows(t, columns_at(t, by)?)
+    let out = t.select(by)?.take(g.first)?
+    let groups: Vec<Vec<u64>> = []
     for s in sums {
         let d = t.data(s.0)?
+        if sums_at_once(d, g.of_row, g.first.len(), s.1) is .Some(line) {
+            add(mut out, "${s.0} ${s.1.name()}", .Numbers(line))?
+            continue
+        }
+        if groups.is_empty() { groups = lists_of(g) }
         let line: Vec<f64> = []
         let ids = ids_for(d, s.1)
         for g in groups { line.push(summed(d, ids, g, s.1, s.0)?) }
@@ -91,8 +141,12 @@ pub fn Table.pivot(t: Table, down: str, across: str, cells: str, sum: Sum) -> Ta
     let out = t.take(sides.first)?.select([down.clone()])?
     let ids = ids_for(d, sum)
     let lines: Vec<Vec<f64>> = [Vec.filled(sides.first.len(), std.f64.NAN) for _ in tops.first]
+    // With few places for the rows, each place is a group.
+    let is_dense = tops.first.len() * sides.first.len() <= 4 * t.rows + 1000
+    let quick: Option<Vec<f64>> = if is_dense { sums_at_once(d, [tops.of_row[r] * sides.first.len() + sides.of_row[r] for r in 0..t.rows], tops.first.len() * sides.first.len(), sum) } else { .None }
+    if quick is .Some(all) { for k in 0..lines.len() { for i in 0..sides.first.len() { lines[k][i] = all[k * sides.first.len() + i] } } }
     // Only the places where rows meet are worked out.
-    for g in grouped(t, [rows, heads]) { lines[tops.of_row[g[0]]][sides.of_row[g[0]]] = summed(d, ids, g, sum, cells)? }
+    else { for g in grouped(t, [rows, heads]) { lines[tops.of_row[g[0]]][sides.of_row[g[0]]] = summed(d, ids, g, sum, cells)? } }
     let gone: Option<u64> = .None
     let names = Set.new<str>()
     let _ = names.insert(down.clone())
@@ -114,21 +168,33 @@ pub fn Table.pivot(t: Table, down: str, across: str, cells: str, sum: Sum) -> Ta
 /// The way back from a pivot: one row per cell, with the old column's name in `name` and its cell in `value`.
 pub fn Table.melt(t: Table, keep: [str]) -> Table fails { Error } {
     let kept = columns_at(t, keep)?
-    let rows: Vec<u64> = []
-    let names: Vec<Option<str>> = []
-    let values: Vec<Cell> = []
-    for i in 0..t.columns.len() {
-        if kept.contains(i) { continue }
-        for r in 0..t.rows {
-            rows.push(r)
-            names.push(.Some(t.columns[i].name.clone()))
-            values.push(t.columns[i].data.at(r))
-        }
-    }
-    let out = t.take(rows)?.select(keep)?
     for k in keep { if k == "name" || k == "value" { fail .DuplicateColumn { name: k.clone() } } }
+    let melted = [i for i in 0..t.columns.len() if !kept.contains(i)]
+    let out = Table { columns: [], rows: t.rows * melted.len() }
+    for i in kept {
+        let data = t.columns[i].data.clone()
+        make_room(mut data, out.rows - std.num.min(out.rows, t.rows))
+        if melted.is_empty() { data = picked(t, []).columns[i].data.clone() }
+        for _ in 1..melted.len() { add_all(mut data, t.columns[i].data) }
+        out.columns.push(Column { name: t.columns[i].name.clone(), data })
+    }
+    let names: Vec<Option<str>> = Vec.with_capacity(out.rows)
+    let is_same = true
+    for i in melted {
+        for _ in 0..t.rows { names.push(.Some(t.columns[i].name.clone())) }
+        if t.columns[i].data.kind() != t.columns[melted[0]].data.kind() { is_same = false }
+    }
+    let values: Data = if is_same && !melted.is_empty() && t.columns[melted[0]].data is .Numbers(_) {
+        let all: Vec<f64> = Vec.with_capacity(out.rows)
+        for i in melted { if t.columns[i].data is .Numbers(v) { all.append_copy(v) } }
+        .Numbers(all)
+    } else {
+        let cells: Vec<Cell> = []
+        for i in melted { for r in 0..t.rows { cells.push(t.columns[i].data.at(r)) } }
+        gather(cells, "number")
+    }
     out.put("name", .Texts(names))?
-    out.put("value", gather(values, "number"))?
+    out.put("value", values)?
     out
 }
 
@@ -154,30 +220,51 @@ pub fn Table.join(t: Table, other: Table, on: [str], join: Join) -> Table fails 
         if !is_same && t.columns[mine[i]].data.missing() < t.rows && other.columns[theirs[i]].data.missing() < other.rows { fail .WrongKind { name: on[i].clone(), needed: kind } }
     }
     // The rows of both tables are grouped together: first mine, then theirs.
+    let quick: Option<Groups> = .None
+    if on.len() == 1 && t.columns[mine[0]].data is .Numbers(a) { if other.columns[theirs[0]].data is .Numbers(b) {
+        quick = group_whole(a, b)
+    } }
     let shared: Vec<Vec<u64>> = []
-    for i in 0..on.len() {
+    if quick.is_none() { for i in 0..on.len() {
         let long = LongTexts { places: Map.new<str, u64>() }
         let both_codes = codes(t.columns[mine[i]].data, mut long)
         for code in codes(other.columns[theirs[i]].data, mut long) { both_codes.push(code) }
         shared.push(move both_codes)
+    } }
+    let g = move quick ?? group_codes(shared, t.rows + other.rows)
+    // The rows of the second table, group after group. Those of group `k` start at `starts[k]`.
+    let (my_gaps, their_gaps) = (rows_lacking(t, mine), rows_lacking(other, theirs))
+    let starts: Vec<u64> = Vec.filled(g.first.len() + 2, 0)
+    for r in 0..other.rows { if !their_gaps[r] { starts[g.of_row[t.rows + r] + 2] += 1 } }
+    for k in 2..starts.len() { starts[k] += starts[k - 1] }
+    let list: Vec<u64> = Vec.filled(other.rows, 0)
+    for r in 0..other.rows {
+        if their_gaps[r] { continue }
+        let k = g.of_row[t.rows + r]
+        list[starts[k + 1]] = r
+        starts[k + 1] += 1
     }
-    let g = group_codes(shared, t.rows + other.rows)
-    // The rows of the second table in each group.
-    let lists: Vec<Vec<u64>> = [[] for _ in g.first]
-    for r in 0..other.rows { if !lacks(other, theirs, r) { lists[g.of_row[t.rows + r]].push(r) } }
     // Equal keys on both sides multiply, so count the rows before making them.
     let total: u64 = other.rows
+    // Whether each of my rows ends up in the result exactly once, in its old place.
+    let is_even = join != .All
     for r in 0..t.rows {
-        total += if lacks(t, mine, r) { 1 } else { std.num.max(lists[g.of_row[r]].len(), 1) }
+        let k = g.of_row[r]
+        let count = if my_gaps[r] { 0u64 } else { starts[k + 1] - starts[k] }
+        total += std.num.max(count, 1)
+        if count > 1 || (count == 0 && join == .Both) { is_even = false }
         if total > MOST_NUMBERS / (t.columns.len() + other.columns.len()) { fail .TooLarge { most: MOST_NUMBERS } }
     }
     let left: Vec<Option<u64>> = []
-    let right: Vec<Option<u64>> = []
+    let right: Vec<Option<u64>> = Vec.with_capacity(total)
+    if is_even { for r in 0..t.rows { right.push(if my_gaps[r] || starts[g.of_row[r]] == starts[g.of_row[r] + 1] { .None } else { .Some(list[starts[g.of_row[r]]]) }) } }
+    else { left.reserve(total) }
     let used = Vec.filled(other.rows, false)
-    for r in 0..t.rows {
+    if !is_even { for r in 0..t.rows {
         let k = g.of_row[r]
-        let is_alone = lacks(t, mine, r) || lists[k].is_empty()
-        if !is_alone { for f in lists[k] {
+        let is_alone = my_gaps[r] || starts[k] == starts[k + 1]
+        if !is_alone { for i in starts[k]..starts[k + 1] {
+            let f = list[i]
             left.push(.Some(r))
             right.push(.Some(f))
             used[f] = true
@@ -186,7 +273,7 @@ pub fn Table.join(t: Table, other: Table, on: [str], join: Join) -> Table fails 
             left.push(.Some(r))
             right.push(.None)
         }
-    }
+    } }
     if join == .All {
         for r in 0..other.rows {
             if !used[r] {
@@ -195,18 +282,21 @@ pub fn Table.join(t: Table, other: Table, on: [str], join: Join) -> Table fails 
             }
         }
     }
-    let out = picked(t, left)
-    let more = picked(other, right)
-    for i in 0..more.columns.len() {
-        let name = more.columns[i].name.clone()
+    let out = if is_even { t.clone() } else { picked(t, left) }
+    // A key column without any value is made again from both tables.
+    if is_even { for m in mine { if t.columns[m].data.missing() == t.rows { left = [.Some(r) for r in 0..t.rows] } } }
+    for i in 0..other.columns.len() {
+        let name = other.columns[i].name.clone()
+        // Every row then has its key from the first table.
+        if has(on, name) && join != .All && t.data(name)?.missing() < t.rows { continue }
         if has(on, name) {
             // Rows only the second table has take the shared value from it.
-            let cells = merged(out.data(name)?, more.columns[i].data, left)
-            let kind = if t.data(name)?.missing() == t.rows { more.columns[i].data.kind() } else { t.data(name)?.kind() }
+            let cells = merged(out.data(name)?, pick(other.columns[i].data, right), left)
+            let kind = if t.data(name)?.missing() == t.rows { other.columns[i].data.kind() } else { t.data(name)?.kind() }
             out.put(name, gather(cells, kind))?
             continue
         }
-        out.put(free_name(out.names(), name), more.columns[i].data.clone())?
+        out.put(free_name(out.names(), name), pick(other.columns[i].data, right))?
     }
     out
 }
@@ -223,9 +313,17 @@ priv fn merged(a: Data, b: Data, left: [Option<u64>]) -> Vec<Cell> {
     cells
 }
 
-priv fn lacks(t: Table, columns: [u64], r: u64) -> bool {
-    for c in columns { if t.columns[c].data.is_missing(r) { return true } }
-    false
+/// Which rows have no value in one of these columns.
+priv fn rows_lacking(t: Table, columns: [u64]) -> Vec<bool> {
+    let out = Vec.filled(t.rows, false)
+    for c in columns {
+        match t.columns[c].data {
+            .Numbers(v) => for r in 0..v.len() { if v[r] != v[r] { out[r] = true } }
+            .Texts(v) => for r in 0..v.len() { if v[r].is_none() { out[r] = true } }
+            .Flags(v) => for r in 0..v.len() { if v[r].is_none() { out[r] = true } }
+        }
+    }
+    out
 }
 
 /// Puts each number in one of these ranges: `edges` 0, 18, 65 make `0-18` and `18-65`.

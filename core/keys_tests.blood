@@ -50,6 +50,11 @@ test "groups hold equal rows and no others" (seed: u64, mut tape: std.Tape) {
     }
     let long = LongTexts { places: Map.new<str, u64>() }
     let slow = group_sorted([codes(t.columns[c].data, mut long) for c in columns], t.rows)
+    if t.columns.len() > 0 { for c in t.columns {
+        let one = group_cells(c.data)
+        let other = group_codes([codes(c.data, mut long)], t.rows)
+        if one.first != other.first || one.of_row != other.of_row { odd.push("${c.name} ") }
+    } }
     assert odd == "" && g.first == first && slow.first == g.first && slow.of_row == g.of_row
 }
 
@@ -129,19 +134,71 @@ test "a delimiter that is no letter cannot cut one in half" {
     assert said.contains("line 2")
 }
 
+/// What the logistic learners make smaller, worked out row by row.
+priv fn plain_surprise(m: Lines, x: Matrix, y: [u64], alpha: f64) -> f64 {
+    let total: f64 = 0.0
+    for w in m.weights.data { total += alpha * w * w / 2.0 }
+    for r in 0..x.rows { total -= std.f64.ln(line_chances(m, x.row(r))[y[r]]) }
+    total
+}
+
+test "with three classes no small step is better" (seed: u64, mut tape: std.Tape) {
+    let rows = 6 + tape.pick(30)
+    let cols = 1 + tape.pick(3)
+    let x = Matrix { rows, cols, data: [tape.pick(41).to_f64() / 10.0 - 2.0 for _ in 0..rows * cols] }
+    let classes = 3 + tape.pick(2)
+    let y = [if r < classes { r } else { tape.pick(classes) } for r in 0..rows]
+    let m = fit_logistic(x, y, classes, 0.7)?
+    let least = plain_surprise(m, x, y, 0.7)
+    let odd = ""
+    for i in 0..classes * (cols + 1) {
+        for step in [1e-3f64, -1e-3] {
+            let near = m.clone()
+            if i < classes * cols { near.weights.data[i] += step } else { near.shifts[i - classes * cols] += step }
+            if plain_surprise(near, x, y, 0.7) < least - 1e-10 { odd.push("$i ") }
+        }
+    }
+    assert odd == ""
+}
+
+test "rows end in the same leaves whether one or many walk" (seed: u64, mut tape: std.Tape) {
+    let rows = 2 + tape.pick(60)
+    let x = Matrix { rows, cols: 3, data: [tape.pick(9).to_f64() for _ in 0..rows * 3] }
+    let goal = Goal { classes: 3, y: [tape.pick(3).to_f64() for _ in 0..rows] }
+    let trees = grow_forest(x, goal, 4, Growth { depth: tape.pick(6), leaf: 1, features: 2, seed })
+    let state = seed
+    let asked = Matrix { rows: 1100, cols: 3, data: [(next(mut state) % 11).to_f64() - 1.0 for _ in 0..3300u64] }
+    let out: Vec<f64> = Vec.filled(asked.rows * 3, 0.0)
+    walk(trees, asked, 1.0, 3, mut out)
+    let odd = ""
+    for r in 0..asked.rows { for k in 0..3u64 {
+        let total: f64 = 0.0
+        for t in trees { total += t.nodes[leaf_at(t, asked.row(r))].value[k] }
+        if total != out[r * 3 + k] { odd.push("$r ") }
+    } }
+    assert odd == ""
+}
+
+test "melt keeps every cell" {
+    let t = parse_csv(std.bytes.of_str("k,a,b,c\nx,1,,u\ny,2,4,\n"), CsvReader {})?
+    assert t.melt(["k"])?.csv() == "k,name,value\nx,a,1\ny,a,2\nx,b,\ny,b,4\nx,c,u\ny,c,\n"
+    assert t.select(["k", "a", "b"])?.melt(["k"])?.csv() == "k,name,value\nx,a,1\ny,a,2\nx,b,\ny,b,4\n"
+    assert t.select(["k"])?.melt(["k"])?.rows == 0 && t.select(["a", "b"])?.melt([])?.rows == 4
+}
+
 test "two classes and the general way agree" {
     let x = Matrix { rows: 8, cols: 2, data: [0.1, 1.0, 0.4, -1.0, 0.9, 0.5, 1.2, 0.0, -0.3, 0.2, 2.0, 1.0, -1.0, 0.3, 0.0, 0.0] }
     let y: Vec<u64> = [0, 0, 1, 1, 0, 1, 1, 0]
     let m = fit_logistic(x, y, 2, 0.7)?
     let chances: Vec<f64> = Vec.filled(8, 0.0)
     let quick = surprise_of_two([m.weights.at(0, 0), m.weights.at(0, 1), m.shifts[0]], [0.1, 1.0, 1.0, 0.4, -1.0, 1.0, 0.9, 0.5, 1.0, 1.2, 0.0, 1.0, -0.3, 0.2, 1.0, 2.0, 1.0, 1.0, -1.0, 0.3, 1.0, 0.0, 0.0, 1.0], y, 0.7, mut chances)
-    assert std.f64.abs(quick - surprise(m, x, y, 0.7)) < 1e-12
+    assert std.f64.abs(quick - plain_surprise(m, x, y, 0.7)) < 1e-12
     // No small step in any direction is better.
     for i in 0..3u64 {
         for step in [1e-3f64, -1e-3] {
             let near = m.clone()
             if i < 2 { near.weights.data[i] += step } else { near.shifts[0] += step }
-            assert surprise(near, x, y, 0.7) >= quick
+            assert plain_surprise(near, x, y, 0.7) >= quick
         }
     }
 }
@@ -160,4 +217,87 @@ test "pivot gives what grouping by both columns gives" (seed: u64, mut tape: std
     let filled: u64 = 0
     for c in wide.columns[1..] { filled += wide.rows - c.data.missing() }
     assert odd == "" && filled == long.rows - long.columns[2].data.missing()
+}
+
+test "join gives what trying every pair of rows gives" (seed: u64, mut tape: std.Tape) {
+    let (a, b) = (drawn_table(mut tape)?, drawn_table(mut tape)?)
+    let key = ["x", "s", "f"][tape.pick(3)].clone()
+    let odd = ""
+    if has(a.names(), key) {
+        for how in [Join.Both, .Left, .All] {
+            let left: Vec<Option<u64>> = []
+            let right: Vec<Option<u64>> = []
+            let used = Vec.filled(b.rows, false)
+            for r in 0..a.rows {
+                let is_alone = true
+                for q in 0..b.rows {
+                    if a.cell(key, r)? is .Missing || a.cell(key, r)? != b.cell(key, q)? { continue }
+                    left.push(.Some(r))
+                    right.push(.Some(q))
+                    used[q] = true
+                    is_alone = false
+                }
+                if is_alone && how != .Both {
+                    left.push(.Some(r))
+                    right.push(.None)
+                }
+            }
+            if how == .All { for q in 0..b.rows { if !used[q] {
+                left.push(.None)
+                right.push(.Some(q))
+            } } }
+            let j = a.join(b, [key.clone()], how)?
+            if j.rows != left.len() { odd.push("rows ") } else { for i in 0..left.len() {
+                let wanted = if left[i] is .Some(r) { a.cell(key, r)? } else if right[i] is .Some(q) { b.cell(key, q)? } else { Cell.Missing }
+                if j.cell(key, i)? != wanted { odd.push("key $i ") }
+                if right[i] is .Some(q) { if j.columns[j.columns.len() - 1].data.at(i) != b.columns[b.columns.len() - 1].data.at(q) { odd.push("cell $i ") } }
+            } }
+        }
+    }
+    assert odd == ""
+}
+
+test "a second key without values takes its kind from the other table" {
+    let a = parse_csv(std.bytes.of_str("k,m,v\n1,,5\n2,,6\n"), CsvReader {})?
+    let b = parse_csv(std.bytes.of_str("k,m,w\n1,x,7\n"), CsvReader {})?
+    let j = a.join(b, ["k", "m"], .Left)?
+    assert j.csv() == "k,m,v,w\n1,,5,\n2,,6,\n" && j.data("m")?.kind() == "text"
+}
+
+test "one pass over all groups gives what each group gives" (seed: u64, mut tape: std.Tape) {
+    let t = drawn_table(mut tape)?
+    let odd = ""
+    let g = group_rows(t, [1])
+    let lists = grouped(t, [1])
+    for name in ["x", "at"] {
+        for s in [Sum.Count, .Total, .Mean, .Least, .Most, .First, .Last] {
+            if sums_at_once(t.data(name)?, g.of_row, g.first.len(), s) is .Some(quick) {
+                for k in 0..lists.len() {
+                    let slow = summed(t.data(name)?, [], lists[k], s, name)?
+                    if quick[k] != slow && (quick[k] == quick[k] || slow == slow) { odd.push("$name ${s.name()} $k ") }
+                }
+            }
+        }
+    }
+    assert odd == ""
+}
+
+test "a quantile needs no full sort" (seed: u64, mut tape: std.Tape) {
+    let n = 1 + tape.pick(400)
+    let steps = 1 + tape.pick(500)
+    let v = [if tape.pick(20) == 0 { std.f64.NAN } else { tape.pick(steps).to_f64() / 7.0 - 5.0 } for _ in 0..n]
+    let odd = ""
+    for share in [0.0f64, 0.1, 0.25, 0.5, 0.75, 0.999, 1.0] {
+        let (a, b) = (quantile(v, share), quantile_sorted(sorted(v), share))
+        if a != b && (a == a || b == b) { odd.push("$share ") }
+    }
+    let t = Table.new()
+    t.put("v", .Numbers(v.clone()))?
+    let d = t.describe()?
+    for q in [("min", 0.0f64), ("25%", 0.25), ("50%", 0.5), ("75%", 0.75), ("max", 1.0)] {
+        let want = quantile_sorted(sorted(v), q.1)
+        let cell = d.cell(q.0, 0)?
+        if cell != (if want == want { Cell.Number(want) } else { Cell.Missing }) { odd.push("${q.0} ") }
+    }
+    assert odd == ""
 }

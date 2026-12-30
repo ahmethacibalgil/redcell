@@ -52,7 +52,7 @@ pub fn main() -> u8 fails { redcell.Error, std.sys.IoError } {
 }
 
 priv fn lap(name: str, start: u64) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let ms = (std.perf.now_ns() - start) / 1000000
-    std.sys.Stdio.write_out("$name: $ms ms\n")?
+    let tenths = (std.perf.now_ns() - start) / 100000
+    std.sys.Stdio.write_out("$name: ${tenths / 10}.${tenths % 10} ms\n")?
     std.perf.now_ns()
 }

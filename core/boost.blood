@@ -4,12 +4,6 @@ namespace redcell
 /// Every round adds one tree per output, and `rate` of what it says. The outputs are amounts or log-odds.
 @derive(std.Json) priv struct Boosted { base: Vec<f64>, rate: f64, trees: Vec<Tree> }
 
-priv fn boosted_at(b: Boosted, x: [f64]) -> Vec<f64> {
-    let out = b.base.clone()
-    for i in 0..b.trees.len() { out[i % out.len()] += b.rate * b.trees[i].nodes[leaf_at(b.trees[i], x)].value[0] }
-    out
-}
-
 /// The chance of each class. Two classes share one output.
 priv fn chances_of(z: [f64]) -> Vec<f64> {
     if z.len() == 1 { return [sigmoid(-z[0]), sigmoid(z[0])] }

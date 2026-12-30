@@ -128,13 +128,46 @@ priv fn group_sorted(columns: [Vec<u64>], rows: u64) -> Groups {
     Groups { of_row, first }
 }
 
+/// `group_codes` for whole numbers that lie close together, such as years or numbered items. Each has a slot of its
+/// own then. `.None` for any others. The numbers of `more` come after those of `v`.
+priv fn group_whole(v: [f64], more: [f64]) -> Option<Groups> {
+    let (low, high) = (std.f64.INFINITY, -std.f64.INFINITY)
+    let is_whole = true
+    for part in [v, more] {
+        for x in part {
+            if x < low { low = x }
+            if x > high { high = x }
+            if x != std.f64.floor(x) && x == x { is_whole = false }
+            if !is_whole { return .None }
+        }
+    }
+    if !(high - low < std.num.min(4 * (v.len() + more.len()) + 1000, 1 << 24).to_f64()) || std.f64.abs(low) > 1e15 { return .None }
+    let gone = (high - low).to_u64() + 1
+    let slots: Vec<u64> = Vec.filled(gone + 1, 0)
+    let of_row = Vec.with_capacity<u64>(v.len() + more.len())
+    let first: Vec<u64> = []
+    for part in [v, more] {
+        for x in part {
+            let at = if x != x { gone } else { (x - low).to_u64() }
+            if slots[at] == 0 {
+                first.push(of_row.len())
+                slots[at] = first.len()
+            }
+            of_row.push(slots[at] - 1)
+        }
+    }
+    .Some(Groups { of_row, first })
+}
+
 /// The groups of rows that are equal in these columns. Missing cells are equal to each other.
 priv fn group_rows(t: Table, columns: [u64]) -> Groups {
+    if columns.len() == 1 { return group_cells(t.columns[columns[0]].data) }
     let long = LongTexts { places: Map.new<str, u64>() }
     group_codes([codes(t.columns[c].data, mut long) for c in columns], t.rows)
 }
 
 priv fn group_cells(d: Data) -> Groups {
+    if d is .Numbers(v) { if group_whole(v, []) is .Some(g) { return g } }
     let long = LongTexts { places: Map.new<str, u64>() }
     group_codes([codes(d, mut long)], d.len())
 }

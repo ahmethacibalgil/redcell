@@ -247,14 +247,6 @@ pub fn Table.join_here(mut t: Table, other: Table, on: [str], join: Join) fails 
     t = t.join(other, on, join)?
 }
 
-/// The same table as `join` gives. All cores share the copy of `t` when every row of it finds one partner at most.
-pub fn Table.join_wide(t: Table, other: Table, on: [str], join: Join) -> Table needs { std.tasks.Tasks } fails { Error } {
-    let .Some(more) = quick_columns(t, other, on, join)? else { return t.join(other, on, join)? }
-    let out = Table { rows: t.rows, columns: std.tasks.par_map_dynamic(t.columns, 1) { c => Column { name: c.name.clone(), data: copied_data(c.data) } } }
-    for c in move more { out.columns.push(move c) }
-    out
-}
-
 /// The places of the key columns in both tables.
 priv fn join_keys(t: Table, other: Table, on: [str]) -> (Vec<u64>, Vec<u64>) fails { Error } {
     if on.len() == 0 { fail .BadOption { name: "on" } }

@@ -36,9 +36,11 @@ All seven waves are done.
 
 ## Decided against, and why
 
-- **Columns shared between tables.** `Shared<T>` has to be handed back by hand, so every table would become a value that the caller must close. A call that adds a column copies the table instead. `join_here` avoids the copy where it matters most: on a million rows the copying `join` is slower than pandas, which shares columns, and `join_here` and `join_wide` are faster.
+- **Columns shared between tables.** `Shared<T>` has to be handed back by hand, so every table would become a value that the caller must close. A call that adds a column copies the table instead. `join_here` avoids the copy where it matters most: on a million rows the copying `join` is slower than pandas, which shares columns, and `join_here` is faster.
 - **Its own threads.** The caller provides them. Every call with threads ends in `_wide` and gives the same result as the one without, because work is cut into parts whose size does not depend on the number of cores.
 - **Reading pickle or joblib files.** Opening them can run code.
+
+- **A join that copies on all cores.** Alone it beat pandas, but among the other steps of the benchmark it took 6.0 ms against 5.6 at a million rows, and 6.7 on one core. Memory is the limit, not the cores.
 
 ## Next
 

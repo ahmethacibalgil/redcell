@@ -37,8 +37,6 @@ test "a join on whole numbers is the same as one on their texts" {
             let here = a.select(["n", "row"])?
             here.join_here(b.select(["n", "value", "word", "even"])?, ["n"], way)?
             assert here.csv() == one.csv()
-            let wide = provide { std.tasks.PoolTasks } { a.select(["n", "row"])?.join_wide(b.select(["n", "value", "word", "even"])?, ["n"], way)? }
-            assert wide.csv() == one.csv()
             assert one.rows == two.rows
             for r in 0..one.rows { for name in ["row", "value", "word", "even"] { assert one.cell(name, r)?.text() == two.cell(name, r)?.text() } }
         }

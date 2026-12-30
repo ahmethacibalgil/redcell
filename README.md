@@ -161,42 +161,42 @@ Results are compared with pandas 3.1.2 and scikit-learn 1.10.0 on small tables: 
 
 | ms | redcell, 100,000 rows | Python | redcell, 1,000,000 rows | Python |
 |---|---|---|---|---|
-| read CSV | 4.7 | 9.5 | 55.9 | 66.4 |
-| describe | 1.6 | 5.7 | 17.0 | 48.6 |
-| group | 1.6 | 4.7 | 18.7 | 42.0 |
-| sort | 2.9 | 7.3 | 40.6 | 92.4 |
-| drop repeats | 2.8 | 9.9 | 40.3 | 99.6 |
-| value counts | 0.2 | 0.3 | 1.5 | 1.9 |
-| join | 0.6 | 0.9 | 6.8 | 5.5 |
-| join in place (`join_here`) | 0.3 | 0.7 | 3.3 | 5.3 |
-| pivot | 1.2 | 5.4 | 11.4 | 40.6 |
-| melt | 2.8 | 5.4 | 31.0 | 51.0 |
-| correlations | 0.5 | 1.2 | 6.6 | 13.2 |
-| ranked correlations | 5.1 | 23.7 | 66.5 | 326 |
-| write CSV | 21.8 | 74.9 | 327 | 796 |
-| write a table file | 2.2 | 3.1 | 22.3 | 28.2 |
-| read a table file | 1.2 | 2.7 | 10.1 | 23.8 |
-| ridge regression | 9.8 | 19.1 | 106 | 141 |
-| logistic regression | 24.7 | 52.9 | 262 | 642 |
-| forest of 100 trees, 10,000 rows, one core | 166 | 459 | | |
-| the same on all cores (`train_wide`) | 35.2 | 119 | | |
-| gradient boosting, 10,000 rows | 94.8 | 288 | | |
-| `Binned` boosting, all cores | 126 | 382 | 1,028 | 2,239 |
-| `Binned` for amounts, all cores | 88.0 | 289 | 694 | 1,761 |
-| `Binned`, one core | 231 | 373 | 3,036 | 3,793 |
-| elastic net | 12.9 | 17.7 | 142 | 428 |
-| Huber line | 37.0 | 46.7 | 422 | 540 |
-| quantile line, 10,000 rows | 6.8 | 1,662 | | |
-| k-means, all cores | 34.5 | 83.4 | 227 | 605 |
-| k-means, one core | 98.1 | 216 | 641 | 2,172 |
-| main axes (PCA) | 1.1 | 2.3 | 12.1 | 15.3 |
-| odd rows (isolation forest) | 71.1 | 374 | 699 | 3,508 |
-| rolling and smooth means | 1.3 | 2.4 | 14.8 | 26.4 |
-| rank, lag and mean by group | 6.1 | 14.9 | 70.2 | 229 |
-| tests of two groups | 8.3 | 20.6 | 95.0 | 276 |
-| tuning, 9 ways, 5 folds, 10,000 rows, all cores | 81.0 | 1,560 | | |
-| answers of a forest | 205 | 693 | 2,670 | 7,621 |
-| logistic regression, 4 classes | 33.6 | 62.5 | 277 | 841 |
+| read CSV | 7.1 | 10.8 | 57.1 | 65.4 |
+| describe | 1.8 | 6.7 | 20.1 | 52.9 |
+| group | 1.8 | 5.3 | 20.4 | 52.2 |
+| sort | 3.3 | 7.6 | 53.5 | 102 |
+| drop repeats | 3.0 | 11.0 | 47.2 | 104 |
+| value counts | 0.2 | 0.3 | 1.4 | 2.5 |
+| join | 0.6 | 1.3 | 6.7 | 6.3 |
+| join in place (`join_here`) | 0.3 | 0.7 | 3.3 | 5.8 |
+| pivot | 1.2 | 6.4 | 12.2 | 41.8 |
+| melt | 3.0 | 5.6 | 35.5 | 54.4 |
+| correlations | 0.5 | 1.2 | 6.3 | 11.8 |
+| ranked correlations | 5.5 | 25.4 | 64.9 | 342 |
+| write CSV | 23.2 | 78.4 | 257 | 888 |
+| write a table file | 2.2 | 3.0 | 23.9 | 27.4 |
+| read a table file | 1.1 | 2.6 | 12.2 | 32.9 |
+| ridge regression | 11.2 | 24.2 | 126 | 146 |
+| logistic regression | 27.5 | 57.1 | 296 | 707 |
+| forest of 100 trees, 10,000 rows, one core | 187 | 471 | | |
+| the same on all cores (`train_wide`) | 41.0 | 147 | | |
+| gradient boosting, 10,000 rows | 110 | 295 | | |
+| `Binned` boosting, all cores | 168 | 678 | 1,150 | 3,444 |
+| `Binned` for amounts, all cores | 121 | 733 | 743 | 2,601 |
+| `Binned`, one core | 275 | 451 | 3,097 | 4,257 |
+| elastic net | 14.6 | 22.0 | 163 | 564 |
+| Huber line | 41.1 | 52.4 | 473 | 588 |
+| quantile line, 10,000 rows | 7.3 | 1,838 | | |
+| k-means, all cores | 38.1 | 93.3 | 250 | 616 |
+| k-means, one core | 108 | 205 | 694 | 2,544 |
+| main axes (PCA) | 1.2 | 2.8 | 13.0 | 14.7 |
+| odd rows (isolation forest) | 76.5 | 418 | 751 | 3,487 |
+| rolling and smooth means | 1.4 | 3.5 | 14.3 | 26.6 |
+| rank, lag and mean by group | 6.4 | 17.3 | 70.8 | 234 |
+| tests of two groups | 9.1 | 21.8 | 97.3 | 276 |
+| tuning, 9 ways, 5 folds, 10,000 rows, all cores | 98.1 | 2,220 | | |
+| answers of a forest | 283 | 758 | 3,090 | 7,687 |
+| logistic regression, 4 classes | 37.7 | 67.5 | 326 | 1,018 |
 
 Three lines need a word. At a million rows the copying `join` is slower than pandas, which lets both tables share their columns; `join_here` does the same without the copy. The quantile line and the tuning are not close because scikit-learn solves the first with a general solver and starts processes for the second.
 

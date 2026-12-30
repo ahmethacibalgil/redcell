@@ -5,7 +5,7 @@ Package {
     toolchain: "0.0.26"
     caps: [.Fs, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "redcell", source: .Git { url: "https://github.com/ahmethacibalgil/redcell.git", tag: "v0.1.0", path: "core" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "redcell", source: .Git { url: "https://github.com/ahmethacibalgil/redcell.git", tag: "v0.2.0", path: "core" }, caps: [.Fs, .Scheduler] }
         Dep { name: "cel", source: .Git { url: "https://github.com/ahmethacibalgil/blood-cel.git", tag: "v0.1.0", path: "core" } }
     ]
 }

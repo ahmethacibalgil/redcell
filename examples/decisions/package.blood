@@ -1,0 +1,11 @@
+/// A model and a rule engine in one program. Run it in this folder.
+Package {
+    name: "decisions"
+    entry: "decisions.main"
+    toolchain: "0.0.26"
+    caps: [.Fs, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "redcell", source: .Git { url: "https://github.com/ahmethacibalgil/redcell.git", tag: "v0.0.1", path: "core" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "cel", source: .Git { url: "https://github.com/ahmethacibalgil/blood-cel.git", tag: "v0.0.1", path: "core" } }
+    ]
+}

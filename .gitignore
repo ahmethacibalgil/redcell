@@ -1,0 +1,12 @@
+target/
+.blood/
+dist/
+*.lock.tmp
+.DS_Store
+profile.html
+charts.html
+report.html
+model.json
+bench.csv
+prices.html
+/bench

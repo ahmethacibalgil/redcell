@@ -1,0 +1,7 @@
+/// Times the main steps on a file that `tools/bench.py` writes.
+Package {
+    name: "bench"
+    entry: "bench.main"
+    caps: [.Fs, .Scheduler, .Stdio]
+    deps: [Dep { name: "redcell", caps: [.Fs, .Scheduler] }]
+}

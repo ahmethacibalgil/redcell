@@ -1,0 +1,227 @@
+/// Tables made out of groups of rows, and out of two tables.
+namespace redcell
+
+/// What to work out for the numbers of a group. Missing numbers are left out.
+@derive(Copy, Eq, Show) pub enum Sum { Count, Total, Mean, Median, Deviation, Least, Most, Distinct, First, Last }
+
+pub fn Sum.name(s: Sum) -> str {
+    match s {
+        .Count => "count", .Total => "sum", .Mean => "mean", .Median => "median", .Deviation => "std"
+        .Least => "min", .Most => "max", .Distinct => "distinct", .First => "first", .Last => "last"
+    }
+}
+
+/// NaN when the group has no number to work with, except that a count or a sum of nothing is 0.
+priv fn summed(d: Data, rows: [u64], s: Sum, name: str) -> f64 fails { Error } {
+    if s == .Count || s == .Distinct {
+        let seen = Set.new<str>()
+        let n: u64 = 0
+        for r in rows {
+            if d.is_missing(r) { continue }
+            n += 1
+            if s == .Distinct { seen.insert(key_of(d.at(r))) }
+        }
+        return if s == .Count { n.to_f64() } else { seen.len().to_f64() }
+    }
+    let v: Vec<f64> = []
+    for r in rows {
+        match d {
+            .Numbers(x) => if !std.f64.is_nan(x[r]) { v.push(x[r]) }
+            .Flags(x) => if x[r] is .Some(b) { v.push(if b { 1.0 } else { 0.0 }) }
+            .Texts(_) => fail .WrongKind { name: name.clone(), needed: "number" }
+        }
+    }
+    let total: f64 = 0.0
+    for x in v { total += x }
+    if s == .Total { return total }
+    if v.is_empty() { return std.f64.NAN }
+    match s {
+        .Mean => mean(v)
+        .Median => median(v)
+        .Deviation => deviation(v)
+        .Least => quantile(v, 0.0)
+        .Most => quantile(v, 1.0)
+        .First => v[0]
+        .Last => v[v.len() - 1]
+        .Total | .Count | .Distinct => total
+    }
+}
+
+/// The rows of each group, in the order the groups first appear.
+priv fn grouped(t: Table, columns: [u64]) -> Vec<Vec<u64>> {
+    let seen = Map.new<str, u64>()
+    let out: Vec<Vec<u64>> = []
+    let keys = row_keys(t, columns)
+    for r in 0..keys.len() {
+        if seen.lookup(keys[r]) is .Some(g) { out[g].push(r) }
+        else {
+            seen.insert(keys[r].clone(), out.len())
+            out.push([r])
+        }
+    }
+    out
+}
+
+/// One row per different set of values in the `by` columns, with a column such as `price mean` for each sum.
+/// Rows with a missing value in `by` form their own group. No row is dropped silently.
+pub fn Table.group(t: Table, by: [str], sums: [(str, Sum)]) -> Table fails { Error } {
+    let groups = grouped(t, columns_at(t, by)?)
+    let out = t.take([g[0] for g in groups])?.select(by)?
+    for s in sums {
+        let d = t.data(s.0)?
+        let line: Vec<f64> = []
+        for g in groups { line.push(summed(d, g, s.1, s.0)?) }
+        add(mut out, "${s.0} ${s.1.name()}", .Numbers(line))?
+    }
+    out
+}
+
+/// One row per value of `down`, one column per value of `across`, and the sum of `cells` where they meet.
+/// Rows without a value in `across` go to a column called `(missing)`.
+pub fn Table.pivot(t: Table, down: str, across: str, cells: str, sum: Sum) -> Table fails { Error } {
+    let groups = grouped(t, [column_at(t, down)?])
+    let d = t.data(cells)?
+    let heads = t.data(across)?
+    let out = t.take([g[0] for g in groups])?.select([down.clone()])?
+    let found = t.unique(across)?
+    if heads.missing() > 0 { found.push(.Missing) }
+    for head in found {
+        let line: Vec<f64> = []
+        for g in groups {
+            let rows: Vec<u64> = []
+            for r in g { if heads.at(r) == head { rows.push(r) } }
+            line.push(if rows.is_empty() { std.f64.NAN } else { summed(d, rows, sum, cells)? })
+        }
+        add(mut out, if head is .Missing { "(missing)" } else { head.text() }, .Numbers(line))?
+    }
+    out
+}
+
+/// The way back from a pivot: one row per cell, with the old column's name in `name` and its cell in `value`.
+pub fn Table.melt(t: Table, keep: [str]) -> Table fails { Error } {
+    let kept = columns_at(t, keep)?
+    let rows: Vec<u64> = []
+    let names: Vec<Option<str>> = []
+    let values: Vec<Cell> = []
+    for i in 0..t.columns.len() {
+        if kept.contains(i) { continue }
+        for r in 0..t.rows {
+            rows.push(r)
+            names.push(.Some(t.columns[i].name.clone()))
+            values.push(t.columns[i].data.at(r))
+        }
+    }
+    let out = t.take(rows)?.select(keep)?
+    for k in keep { if k == "name" || k == "value" { fail .DuplicateColumn { name: k.clone() } } }
+    out.put("name", .Texts(names))?
+    out.put("value", gather(values, "number"))?
+    out
+}
+
+/// Which rows a join keeps.
+@derive(Copy, Eq, Show) pub enum Join {
+    /// Rows found on both sides.
+    Both
+    /// Every row of the first table.
+    Left
+    /// Every row of either table.
+    All
+}
+
+/// Puts rows side by side where the `on` columns are equal. A missing value equals nothing, not even another one.
+/// A column that both tables have gets ` 2` added to its name for the second table.
+pub fn Table.join(t: Table, other: Table, on: [str], join: Join) -> Table fails { Error } {
+    if on.len() == 0 { fail .BadOption { name: "on" } }
+    let (mine, theirs) = (columns_at(t, on)?, columns_at(other, on)?)
+    for i in 0..on.len() {
+        let kind = t.columns[mine[i]].data.kind()
+        let is_same = kind == other.columns[theirs[i]].data.kind()
+        // Without a value the kind of a column says nothing.
+        if !is_same && t.columns[mine[i]].data.missing() < t.rows && other.columns[theirs[i]].data.missing() < other.rows { fail .WrongKind { name: on[i].clone(), needed: kind } }
+    }
+    let index = Map.new<str, u64>()
+    let lists: Vec<Vec<u64>> = [[]]
+    let their_keys = row_keys(other, theirs)
+    for r in 0..other.rows {
+        if lacks(other, theirs, r) { continue }
+        if index.lookup(their_keys[r]) is .Some(k) { lists[k].push(r) }
+        else {
+            index.insert(their_keys[r].clone(), lists.len())
+            lists.push([r])
+        }
+    }
+    let left: Vec<Option<u64>> = []
+    let right: Vec<Option<u64>> = []
+    let used = Vec.filled(other.rows, false)
+    let my_keys = row_keys(t, mine)
+    for r in 0..t.rows {
+        // The first list is empty and stands for no match.
+        let k = if lacks(t, mine, r) { 0u64 } else { index.lookup(my_keys[r]) ?? 0 }
+        for f in lists[k] {
+            left.push(.Some(r))
+            right.push(.Some(f))
+            used[f] = true
+        }
+        if k == 0 && join != .Both {
+            left.push(.Some(r))
+            right.push(.None)
+        }
+    }
+    if join == .All {
+        for r in 0..other.rows {
+            if !used[r] {
+                left.push(.None)
+                right.push(.Some(r))
+            }
+        }
+    }
+    let out = picked(t, left)
+    let more = picked(other, right)
+    for i in 0..more.columns.len() {
+        let name = more.columns[i].name.clone()
+        if has(on, name) {
+            // Rows only the second table has take the shared value from it.
+            let cells = merged(out.data(name)?, more.columns[i].data, left)
+            let kind = if t.data(name)?.missing() == t.rows { more.columns[i].data.kind() } else { t.data(name)?.kind() }
+            out.put(name, gather(cells, kind))?
+            continue
+        }
+        out.put(free_name(out.names(), name), more.columns[i].data.clone())?
+    }
+    out
+}
+
+priv fn has(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+/// Cells of `a`, or of `b` in the rows that the first table does not have.
+priv fn merged(a: Data, b: Data, left: [Option<u64>]) -> Vec<Cell> {
+    let cells: Vec<Cell> = []
+    for r in 0..left.len() { cells.push(if left[r].is_none() { b.at(r) } else { a.at(r) }) }
+    cells
+}
+
+priv fn lacks(t: Table, columns: [u64], r: u64) -> bool {
+    for c in columns { if t.columns[c].data.is_missing(r) { return true } }
+    false
+}
+
+/// Puts each number in one of these ranges: `edges` 0, 18, 65 make `0-18` and `18-65`.
+/// A range holds its lower edge but not its upper one. Numbers outside all of them are missing.
+pub fn Table.ranges(t: Table, name: str, edges: [f64], into: str) -> Table fails { Error } {
+    if edges.len() < 2 { fail .BadOption { name: "edges" } }
+    for i in 1..edges.len() { if !(edges[i - 1] < edges[i]) { fail .BadOption { name: "edges" } } }
+    let out: Vec<Option<str>> = []
+    for x in t.numbers(name)? {
+        let label: Option<str> = .None
+        for i in 1..edges.len() {
+            if x >= edges[i - 1] && x < edges[i] { label = .Some("${number_text(edges[i - 1])}-${number_text(edges[i])}") }
+        }
+        out.push(move label)
+    }
+    let grown = t.clone()
+    add(mut grown, into, .Texts(out))?
+    grown
+}

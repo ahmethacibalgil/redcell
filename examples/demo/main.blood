@@ -1,0 +1,66 @@
+/// Will this flat sell within 90 days? The 607 flats in the file are invented.
+namespace demo
+
+pub fn main() -> u8 fails { redcell.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        // 1. Look.
+        let raw = redcell.read_csv("examples/demo/flats.csv", redcell.CsvReader {})?
+        say(raw.show(5))?
+        for w in raw.warnings()? { say("- $w\n")? }
+        std.sys.write_text("profile.html", raw.profile("Flats, as they came")?)?
+
+        // 2. Clean.
+        let clean = raw.tidy("town")?.drop_repeats([])?.date_parts("listed", .Refuse)?
+        let flats = priced(clean)?.drop(["listed", "listed year", "listed day", "listed weekday"])?
+        let towns = flats.group(["town"], [("price per m2", .Median), ("price", .Count)])?.sort([("price per m2 median", .Down)])?
+        say("\n${towns.show(10)}")?
+
+        // 3. Draw.
+        let charts = [
+            flats.scatter("area", "price", "sold_in_90_days")?
+            towns.bars("town", "price per m2 median")?
+            flats.boxes("price per m2", "town")?
+            flats.group(["listed month"], [("price per m2", .Mean)])?.lines("listed month", ["price per m2 mean"])?
+        ]
+        std.sys.write_text("charts.html", redcell.page("Flats, cleaned", charts))?
+
+        // 4. Prepare. The model learns its own scaling from the training rows only.
+        let (learn, unseen) = flats.split(redcell.Split { share: 0.3, seed: 1, even: "sold_in_90_days" })?
+
+        // 5. Train.
+        let best = redcell.Training { target: "sold_in_90_days", learner: .Logistic {} }
+        for (name, learner) in [("logistic", redcell.Learner.Logistic {}), ("neighbors", .Neighbors { count: 15 }), ("tree", .Tree { depth: 4, leaf: 10 }), ("forest", .Forest { trees: 100, leaf: 3 }), ("boosting", .Boost { rounds: 60, depth: 2 })] {
+            let scores = redcell.cross_check(learn, redcell.Training { target: best.target.clone(), learner }, 5, 0)?
+            say("$name: ${percent(redcell.mean(scores))} right in cross-checks\n")?
+        }
+        let model = redcell.train(learn, best)?
+
+        // 6. Measure on rows the model has never seen.
+        let result = redcell.confusion(unseen.data("sold_in_90_days")?, model.predict(unseen)?)?
+        say("\n${result.table()?.show(9)}\n${result.scores()?.show(9)}\n${percent(result.accuracy())} right on ${unseen.rows()} unseen flats\n")?
+        std.sys.write_text("report.html", model.exam(unseen, "yes", "Which flats does this model get wrong?")?.html()?)?
+
+        // The same for an amount: what should a flat cost?
+        let worth = redcell.train(learn, redcell.Training { target: "price", learner: .Boost {}, features: ["town", "area", "age", "sea_m", "sea_view"] })?
+        say("price: ${percent(worth.score(unseen)?)} of the variance explained\n")?
+        std.sys.write_text("prices.html", worth.amount_exam(unseen, "Which prices does this model get wrong?")?.html()?)?
+
+        // 7. Save, open again, and use.
+        redcell.write_model(model, "model.json")?
+        let again = redcell.read_model("model.json")?
+        assert again.raw(unseen)?.data == model.raw(unseen)?.data
+        say("wrote profile.html, charts.html, report.html, prices.html and model.json\n")?
+        0
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(text)? }
+
+priv fn percent(x: f64) -> str { "${std.f64.round(x * 1000.0) / 10.0}%" }
+
+priv fn priced(t: redcell.Table) -> redcell.Table fails { redcell.Error } {
+    let (price, area) = (t.numbers("price")?, t.numbers("area")?)
+    let out = t.clone()
+    out.put("price per m2", .Numbers([std.f64.round(price[i] / area[i]) for i in 0..t.rows()]))?
+    out
+}

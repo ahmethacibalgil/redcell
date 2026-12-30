@@ -1,0 +1,196 @@
+/// Columns with names, all of one length.
+namespace redcell
+
+/// One value of a table.
+@derive(Eq, Show) pub enum Cell { Missing, Number(f64), Text(str), Flag(bool) }
+
+/// The cells of one column. A missing number is NaN.
+pub enum Data {
+    Numbers(Vec<f64>)
+    Texts(Vec<Option<str>>)
+    Flags(Vec<Option<bool>>)
+}
+
+pub struct Column { pub name: str, pub data: Data }
+
+pub struct Table {
+    priv columns: Vec<Column> = []
+    priv rows: u64 = 0
+}
+
+pub fn Data.len(d: Data) -> u64 {
+    match d { .Numbers(v) => v.len(), .Texts(v) => v.len(), .Flags(v) => v.len() }
+}
+
+pub fn Data.kind(d: Data) -> str {
+    match d { .Numbers(_) => "number", .Texts(_) => "text", .Flags(_) => "flag" }
+}
+
+pub fn Data.at(d: Data, i: u64) -> Cell {
+    match d {
+        .Numbers(v) => if std.f64.is_nan(v[i]) { .Missing } else { .Number(v[i]) }
+        .Texts(v) => match v[i] { .Some(s) => .Text(s.clone()), .None => .Missing }
+        .Flags(v) => match v[i] { .Some(b) => .Flag(b), .None => .Missing }
+    }
+}
+
+pub fn Data.is_missing(d: Data, i: u64) -> bool {
+    match d { .Numbers(v) => std.f64.is_nan(v[i]), .Texts(v) => v[i].is_none(), .Flags(v) => v[i].is_none() }
+}
+
+pub fn Data.missing(d: Data) -> u64 {
+    let n: u64 = 0
+    for i in 0..d.len() { if d.is_missing(i) { n += 1 } }
+    n
+}
+
+/// The cells at these places, in this order. `.None` gives a missing cell.
+priv fn Data.pick(d: Data, places: [Option<u64>]) -> Data {
+    match d {
+        .Numbers(v) => {
+            let out: Vec<f64> = []
+            for p in places { out.push(if p is .Some(i) { v[i] } else { std.f64.NAN }) }
+            .Numbers(out)
+        }
+        .Texts(v) => {
+            let out: Vec<Option<str>> = []
+            for p in places { out.push(if p is .Some(i) { v[i].clone() } else { .None }) }
+            .Texts(out)
+        }
+        .Flags(v) => {
+            let out: Vec<Option<bool>> = []
+            for p in places { out.push(if p is .Some(i) { v[i] } else { .None }) }
+            .Flags(out)
+        }
+    }
+}
+
+/// Numbers print without a needless `.0`.
+pub fn Cell.text(c: Cell) -> str {
+    match c {
+        .Missing => ""
+        .Number(x) => number_text(x)
+        .Text(s) => s.clone()
+        .Flag(b) => if b { "true" } else { "false" }
+    }
+}
+
+priv fn number_text(x: f64) -> str {
+    let s = "${x + 0.0}"
+    if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { s }
+}
+
+/// Equal cells, and no others, have equal keys.
+priv fn key_of(c: Cell) -> str {
+    match c {
+        .Missing => "m"
+        .Number(x) => "n${x + 0.0}"
+        .Text(s) => "t${s}"
+        .Flag(b) => if b { "f1" } else { "f0" }
+    }
+}
+
+pub fn Table.new() -> Table { Table {} }
+
+pub fn Table.rows(t: Table) -> u64 { t.rows }
+pub fn Table.width(t: Table) -> u64 { t.columns.len() }
+pub fn Table.names(t: Table) -> Vec<str> { [c.name.clone() for c in t.columns] }
+
+priv fn column_at(t: Table, name: str) -> u64 fails { Error } {
+    for i in 0..t.columns.len() { if t.columns[i].name == name { return i } }
+    fail .NoColumn { name: name.clone() }
+}
+
+/// Adds a column, or takes the place of the one with this name.
+pub fn Table.put(mut t: Table, name: str, move data: Data) fails { Error } {
+    if !t.columns.is_empty() && data.len() != t.rows { fail .Shape { expected: t.rows, actual: data.len() } }
+    t.rows = data.len()
+    for i in 0..t.columns.len() {
+        if t.columns[i].name == name {
+            t.columns[i].data = move data
+            return
+        }
+    }
+    t.columns.push(Column { name: name.clone(), data })
+}
+
+/// Adds a column and refuses to take the place of another.
+priv fn add(mut t: Table, name: str, move data: Data) fails { Error } {
+    if has(t.names(), name) { fail .DuplicateColumn { name: name.clone() } }
+    t.put(name, move data)?
+}
+
+/// This name, or with ` 2` after it as often as needed to be a new one.
+priv fn free_name(names: [str], name: str) -> str {
+    let out = name.clone()
+    while has(names, out) { out.push(" 2") }
+    out
+}
+
+pub fn Table.data(t: Table, name: str) -> view Data fails { Error } {
+    let i = column_at(t, name)?
+    t.columns[i].data
+}
+
+pub fn Table.cell(t: Table, name: str, row: u64) -> Cell fails { Error } {
+    let i = column_at(t, name)?
+    if row >= t.rows { fail .Shape { expected: t.rows, actual: row } }
+    t.columns[i].data.at(row)
+}
+
+/// The numbers of a column, NaN where one is missing. Flags count as 1 and 0.
+pub fn Table.numbers(t: Table, name: str) -> Vec<f64> fails { Error } {
+    let i = column_at(t, name)?
+    match t.columns[i].data {
+        .Numbers(v) => v.clone()
+        .Flags(v) => {
+            let out: Vec<f64> = []
+            for f in v { out.push(match f { .Some(b) => if b { 1.0 } else { 0.0 }, .None => std.f64.NAN }) }
+            out
+        }
+        .Texts(_) => fail .WrongKind { name: name.clone(), needed: "number" }
+    }
+}
+
+priv fn picked(t: Table, places: [Option<u64>]) -> Table {
+    let columns: Vec<Column> = []
+    for c in t.columns { columns.push(Column { name: c.name.clone(), data: c.data.pick(places) }) }
+    Table { columns, rows: places.len() }
+}
+
+/// These rows, in this order.
+pub fn Table.take(t: Table, rows: [u64]) -> Table fails { Error } {
+    let places: Vec<Option<u64>> = []
+    for r in rows {
+        if r >= t.rows { fail .Shape { expected: t.rows, actual: r } }
+        places.push(.Some(r))
+    }
+    picked(t, places)
+}
+
+priv fn span(t: Table, from: u64, to: u64) -> Table {
+    let places: Vec<Option<u64>> = []
+    for r in from..to { places.push(.Some(r)) }
+    picked(t, places)
+}
+
+/// One text per row that is equal for rows with equal cells in these columns.
+priv fn row_keys(t: Table, columns: [u64]) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in 0..t.rows {
+        let key = ""
+        for c in columns {
+            let k = key_of(t.columns[c].data.at(r))
+            // The length keeps ("ab", "c") apart from ("a", "bc").
+            key.push("${k.len()}:${k}")
+        }
+        out.push(move key)
+    }
+    out
+}
+
+priv fn columns_at(t: Table, names: [str]) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    for n in names { out.push(column_at(t, n)?) }
+    out
+}

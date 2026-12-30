@@ -1,0 +1,225 @@
+/// Models that ask one question after another.
+namespace redcell
+
+/// `x[feature] <= cut` goes to `left`, all else to `right`. A leaf has `left` 0, as the root is nobody's child.
+@derive(std.Json) priv struct Node {
+    feature: u64 = 0
+    cut: f64 = 0.0
+    left: u64 = 0
+    right: u64 = 0
+    /// The share of each class among the training rows here, or their mean.
+    value: Vec<f64>
+}
+
+@derive(std.Json) priv struct Tree { nodes: Vec<Node> }
+
+@derive(Copy) priv struct Growth {
+    /// 0 means no limit.
+    depth: u64
+    leaf: u64
+    /// How many features each question may choose from.
+    features: u64
+    seed: u64
+}
+
+/// What to learn: classes from 0 up to `classes`, or plain numbers when `classes` is 0.
+priv struct Goal { classes: u64, y: Vec<f64> }
+
+priv fn node_value(goal: Goal, rows: [u64]) -> Vec<f64> {
+    let n = rows.len().to_f64()
+    if goal.classes == 0 {
+        let v = [goal.y[r] for r in rows]
+        return [mean(v)]
+    }
+    let out: Vec<f64> = Vec.filled(goal.classes, 0.0)
+    for r in rows { out[goal.y[r].to_u64()] += 1.0 }
+    [c / n for c in out]
+}
+
+priv fn is_pure(goal: Goal, rows: [u64]) -> bool {
+    for r in rows { if goal.y[r] != goal.y[rows[0]] { return false } }
+    true
+}
+
+/// The training rows in the order of each feature, worked out once for all nodes and all trees.
+priv struct Sorted {
+    /// Per feature: `place << 32 | row`, going up. Rows with the same number share a place.
+    keys: Vec<Vec<u64>>
+    /// Per feature: the key of each row.
+    of_row: Vec<Vec<u64>>
+}
+
+priv const ROW: u64 = 0xffffffff
+
+priv fn sort_rows(x: Matrix) -> Sorted {
+    let out = Sorted { keys: [], of_row: [] }
+    for f in 0..x.cols {
+        let order: Vec<(f64, u64)> = [(x.at(r, f), r) for r in 0..x.rows]
+        order.sort_unstable_by { a, b => compare(a.0, b.0) }
+        let place: u64 = 0
+        let of_row: Vec<u64> = Vec.filled(x.rows, 0)
+        for i in 0..order.len() {
+            if i > 0 && order[i].0 != order[i - 1].0 { place += 1 }
+            of_row[order[i].1] = place << 32 | order[i].1
+        }
+        let keys = of_row.clone()
+        keys.sort_unstable()
+        out.keys.push(move keys)
+        out.of_row.push(move of_row)
+    }
+    out
+}
+
+/// The keys of `rows`, going up. `times` says how often each training row is among them.
+priv fn keys_of(s: Sorted, f: u64, rows: [u64], times: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    // Picking them out of all rows is cheaper than sorting, unless they are few.
+    if rows.len() * 8 > times.len() {
+        for key in s.keys[f] { for _ in 0..times[key & ROW] { out.push(key) } }
+        return out
+    }
+    for r in rows { out.push(s.of_row[f][r]) }
+    out.sort_unstable()
+    out
+}
+
+/// The best question over the chosen features, as (feature, cut).
+priv fn best_cut(x: Matrix, s: Sorted, goal: Goal, rows: [u64], times: [u64], features: [u64], leaf: u64) -> Option<(u64, f64)> {
+    let n = rows.len()
+    let kinds = std.num.max(goal.classes, 1)
+    let middle = if goal.classes == 0 { node_value(goal, rows)[0] } else { 0.0 }
+    // Amounts are measured from their mean in units of the largest distance, so that no square is too large or too small.
+    let unit: f64 = 0.0
+    if goal.classes == 0 { for r in rows { unit = std.f64.max(unit, std.f64.abs(goal.y[r] - middle)) } }
+    if unit == 0.0 { unit = 1.0 }
+    let whole: Vec<f64> = Vec.filled(kinds, 0.0)
+    for r in rows { if goal.classes == 0 { whole[0] += (goal.y[r] - middle) / unit } else { whole[goal.y[r].to_u64()] += 1.0 } }
+    let whole_squares: f64 = 0.0
+    for w in whole { whole_squares += w * w }
+    let best = -std.f64.INFINITY
+    let found: Option<(u64, f64)> = .None
+    for f in features {
+        let order = keys_of(s, f, rows, times)
+        let low: Vec<f64> = Vec.filled(kinds, 0.0)
+        // The squares of what lies on each side, summed over the classes.
+        let (a, b): (f64, f64) = (0.0, whole_squares)
+        for i in 0..n - 1 {
+            let y = goal.y[order[i] & ROW]
+            if goal.classes == 0 {
+                low[0] += (y - middle) / unit
+                a = low[0] * low[0]
+                b = (whole[0] - low[0]) * (whole[0] - low[0])
+            } else {
+                // One row moves from the upper side to the lower. Counts are whole, so nothing is rounded.
+                let k = y.to_u64()
+                a += 2.0 * low[k] + 1.0
+                b -= 2.0 * (whole[k] - low[k]) - 1.0
+                low[k] += 1.0
+            }
+            if order[i] >> 32 == order[i + 1] >> 32 || i + 1 < leaf || n - i - 1 < leaf { continue }
+            // The larger this is, the less the two sides are mixed.
+            let score = a / (i + 1).to_f64() + b / (n - i - 1).to_f64()
+            if score > best + 1e-12 * std.f64.abs(best) || found.is_none() {
+                best = score
+                let (under, over) = (x.at(order[i] & ROW, f), x.at(order[i + 1] & ROW, f))
+                let cut = under / 2.0 + over / 2.0
+                // Rounding must not move the upper value to the lower side.
+                found = .Some((f, if cut >= over { under } else { cut }))
+            }
+        }
+    }
+    found
+}
+
+priv fn grow(x: Matrix, s: Sorted, goal: Goal, move start: Vec<u64>, g: Growth) -> Tree {
+    let state = g.seed
+    let times: Vec<u64> = Vec.filled(x.rows, 0)
+    let nodes: Vec<Node> = [Node { value: node_value(goal, start) }]
+    let open: Vec<(u64, u64, Vec<u64>)> = [(0, 0, move start)]
+    while open.try_pop() is .Some((at, depth, rows)) {
+        if (g.depth > 0 && depth >= g.depth) || rows.len() / 2 < g.leaf || rows.len() < 2 || is_pure(goal, rows) { continue }
+        for r in rows { times[r] += 1 }
+        let features = [f for f in 0..x.cols]
+        let found: Option<(u64, f64)> = .None
+        if g.features < x.cols {
+            features = shuffled(x.cols, next(mut state))
+            found = best_cut(x, s, goal, rows, times, features[0..g.features], g.leaf)
+            // If none of the drawn features can split these rows, try the others one by one.
+            let i = g.features
+            while found.is_none() && i < x.cols {
+                found = best_cut(x, s, goal, rows, times, features[i..i + 1], g.leaf)
+                i += 1
+            }
+        } else {
+            found = best_cut(x, s, goal, rows, times, features, g.leaf)
+        }
+        for r in rows { times[r] = 0 }
+        let .Some(cut) = found else { continue }
+        let low: Vec<u64> = []
+        let high: Vec<u64> = []
+        for r in rows { if x.at(r, cut.0) <= cut.1 { low.push(r) } else { high.push(r) } }
+        let left = nodes.len()
+        nodes.push(Node { value: node_value(goal, low) })
+        nodes.push(Node { value: node_value(goal, high) })
+        nodes[at].feature = cut.0
+        nodes[at].cut = cut.1
+        nodes[at].left = left
+        nodes[at].right = left + 1
+        open.push((left, depth + 1, move low))
+        open.push((left + 1, depth + 1, move high))
+    }
+    Tree { nodes }
+}
+
+/// Many trees, each grown on rows drawn with repeats, so that their mistakes differ.
+priv fn grow_forest(x: Matrix, goal: Goal, trees: u64, g: Growth) -> Vec<Tree> {
+    let s = sort_rows(x)
+    let out: Vec<Tree> = []
+    for seed in tree_seeds(trees, g.seed) { out.push(grow_drawn(x, s, goal, seed, g)) }
+    out
+}
+
+/// The same trees as `grow_forest`, on all cores.
+priv fn grow_forest_wide(x: Matrix, goal: Goal, trees: u64, g: Growth) -> Vec<Tree> needs { std.tasks.Tasks } {
+    let s = sort_rows(x)
+    std.tasks.par_map(tree_seeds(trees, g.seed)) { seed => grow_drawn(x, s, goal, seed, g) }
+}
+
+/// One seed per tree, so that no tree depends on the ones before it.
+priv fn tree_seeds(trees: u64, seed: u64) -> Vec<u64> {
+    let state = seed
+    [next(mut state) for _ in 0..trees]
+}
+
+priv fn grow_drawn(x: Matrix, s: Sorted, goal: Goal, seed: u64, g: Growth) -> Tree {
+    let state = seed
+    let rows = [below(mut state, x.rows) for _ in 0..x.rows]
+    grow(x, s, goal, move rows, Growth { seed: next(mut state), ..g })
+}
+
+/// The nodes a row passes, from the root to its leaf.
+priv fn path(t: Tree, x: [f64]) -> Vec<u64> {
+    let at: u64 = 0
+    let out: Vec<u64> = [0]
+    while t.nodes[at].left != 0 {
+        at = if x[t.nodes[at].feature] <= t.nodes[at].cut { t.nodes[at].left } else { t.nodes[at].right }
+        out.push(at)
+    }
+    out
+}
+
+priv fn leaf_at(t: Tree, x: [f64]) -> u64 {
+    let at: u64 = 0
+    while t.nodes[at].left != 0 { at = if x[t.nodes[at].feature] <= t.nodes[at].cut { t.nodes[at].left } else { t.nodes[at].right } }
+    at
+}
+
+/// The mean of what the trees say.
+priv fn trees_say(trees: [Tree], x: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(trees[0].nodes[0].value.len(), 0.0)
+    for t in trees {
+        let at = leaf_at(t, x)
+        for k in 0..out.len() { out[k] += t.nodes[at].value[k] }
+    }
+    [v / trees.len().to_f64() for v in out]
+}

@@ -1,0 +1,13 @@
+/// `redcell`: look at data, clean it, draw it, train a model on it and question what the model says.
+///
+/// `.Fs` is for `read_csv`, `write_csv`, `read_model` and `write_model`, `.Scheduler` for `train_wide`. All else
+/// needs no access.
+Package {
+    name: "redcell"
+    version: "0.0.1"
+    src: "."
+    caps: [.Fs, .Scheduler]
+    deps: [Dep { name: "csv", source: .Blood }]
+    // Only to test forests on real threads.
+    test_caps: [.Scheduler]
+}

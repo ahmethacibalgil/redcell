@@ -1,0 +1,133 @@
+namespace redcell
+
+priv fn small() -> Table fails { Error } {
+    parse_csv(std.bytes.of_str("size,city,sold\n1,A,no\n2,A,no\n3,B,no\n,B,yes\n8,A,yes\n9,B,yes\n10,A,yes\n1.5,B,no\n"), CsvReader {})?
+}
+
+priv fn learners() -> Vec<Learner> { [.Logistic { alpha: 1.0 }, .Neighbors { count: 3 }, .Tree { depth: 0, leaf: 1 }, .Forest { trees: 7 }, .Boost { rounds: 6 }] }
+
+test "a saved model answers the same" {
+    let t = small()?
+    for l in learners() {
+        let m = train(t, Training { target: "sold", learner: l })?
+        let again = open_model(m.save())?
+        assert again.raw(t)?.data == m.raw(t)?.data
+        assert again.save() == m.save()
+    }
+}
+
+test "a damaged model is refused" {
+    let t = small()?
+    let text = train(t, Training { target: "sold", learner: .Tree {} })?.save()
+    assert (try open_model("")).err() is .Some(.BadModel)
+    assert (try open_model("{}")).err() is .Some(.BadModel)
+    assert (try open_model(text.replace("\"redcell\":1", "\"redcell\":2"))).err() is .Some(.BadModel)
+    // A child that points back would never end.
+    assert text.contains("\"left\":1,")
+    assert (try open_model(text.replace("\"left\":0,\"right\":0", "\"left\":1,\"right\":1"))).err() is .Some(.BadModel)
+    assert (try open_model(text.replace("\"left\":1,", "\"left\":999,"))).err() is .Some(.BadModel)
+}
+
+test "a changed byte never traps" (seed: u64, mut tape: std.Tape) {
+    let t = small()?
+    let l = learners()[tape.pick(5)]
+    let bytes = std.bytes.of_str(train(t, Training { target: "sold", learner: l })?.save())
+    bytes[tape.pick(bytes.len())] = (48 + tape.pick(10)).to_u8()
+    let text = std.text.from_utf8(bytes) ?? ""
+    if (try open_model(text)) is .Ok(m) { let _ = try m.raw(t) }
+}
+
+test "effects add up to the change in the answer" {
+    let t = small()?
+    for l in [Learner.Tree { depth: 0, leaf: 1 }, Learner.Forest { trees: 7 }] {
+        let m = train(t, Training { target: "sold", learner: l })?
+        let (said, pushed) = (m.chances(t, "yes")?, m.effects(t, "yes")?)
+        // What is left after taking the pushes away is the start: the same for every row.
+        let start = [said[r] - pushed[2 * r] - pushed[2 * r + 1] for r in 0..t.rows()]
+        for s in start { assert std.f64.abs(s - start[0]) < 1e-12 }
+    }
+}
+
+test "a full tree remembers its training rows" {
+    let t = small()?.drop_missing([])?
+    assert train(t, Training { target: "sold", learner: .Tree {} })?.score(t)? == 1.0
+}
+
+test "rows no question can split end in one leaf" {
+    let t = parse_csv(std.bytes.of_str("x,y\n1,a\n1,b\n1,a\n"), CsvReader {})?
+    let m = train(t, Training { target: "y", learner: .Tree {} })?
+    assert std.f64.abs(m.chances(t, "a")?[0] - 2.0 / 3.0) < 1e-12
+}
+
+test "a value never seen in training is no value" {
+    let t = small()?
+    let recipe = Recipe.learn(t, ["size", "city"], .Keep)?
+    assert recipe.names() == ["size", "city=A", "city=B"]
+    let other = parse_csv(std.bytes.of_str("city,size\nC,\n"), CsvReader {})?
+    // The median of the training rows stands in for the missing size.
+    assert recipe.apply(other)?.data == [3.0, 0.0, 0.0]
+}
+
+test "the test rows teach nothing" {
+    let t = small()?
+    let (a, b) = t.split(Split { share: 0.25, seed: 1, even: "sold" })?
+    assert a.rows() == 6 && b.rows() == 2
+    assert b.value_counts("sold")?.numbers("count")? == [1.0, 1.0]
+}
+
+test "tasks and options that do not fit are refused" {
+    let t = small()?
+    assert (try train(t, Training { target: "sold", learner: .Line {} })).err() is .Some(.WrongTask)
+    assert (try train(t, Training { target: "size", learner: .Logistic {} })).err() is .Some(.WrongTask)
+    assert (try train(t, Training { target: "sold", learner: .Neighbors { count: 9 } })).err() is .Some(.BadOption { .. })
+    assert (try train(t, Training { target: "sold", learner: .Logistic { alpha: 0.0 } })).err() is .Some(.BadOption { .. })
+    assert (try train(t, Training { target: "nope", learner: .Tree {} })).err() is .Some(.NoColumn { .. })
+}
+
+test "a line without a unique answer says so" {
+    let t = parse_csv(std.bytes.of_str("a,b,y\n1,2,1\n2,4,2\n3,6,4\n"), CsvReader {})?
+    assert (try train(t, Training { target: "y", learner: .Line { alpha: 0.0 } })).err() is .Some(.Singular)
+}
+
+test "every row is tested once" {
+    let t = small()?
+    assert cross_check(t, Training { target: "sold", learner: .Tree {} }, 4, 0)?.len() == 4
+}
+
+test "a forest grown on all cores is the same forest" {
+    let t = small()?
+    let o = Training { target: "sold", learner: .Forest { trees: 9, seed: 4 } }
+    provide { std.tasks.PoolTasks } { assert train_wide(t, o)?.save() == train(t, o)?.save() }
+    let tree = Training { target: "sold", learner: .Tree {} }
+    provide { std.tasks.PoolTasks } { assert train_wide(t, tree)?.save() == train(t, tree)?.save() }
+}
+
+test "every fold sees every class" {
+    let t = Table.new()
+    t.put("x", .Numbers([i.to_f64() for i in 0..40u64]))?
+    // One row in ten is rare. Unlucky folds would have none and fail to train or test on it.
+    t.put("y", .Texts([.Some(if i % 10 == 0 { "rare" } else { "usual" }) for i in 0..40u64]))?
+    for seed in 0..5u64 { assert cross_check(t, Training { target: "y", learner: .Neighbors { count: 1 } }, 4, seed)?.len() == 4 }
+}
+
+test "effects on amounts and log-odds add up too" {
+    let t = small()?.drop_missing([])?
+    for l in [Learner.Line { alpha: 1.0 }, Learner.Tree {}, Learner.Forest { trees: 5 }, Learner.Boost { rounds: 9 }] {
+        let m = train(t, Training { target: "size", learner: l })?
+        let (said, pushed) = (m.raw(t)?.data, m.amount_effects(t)?)
+        let start = [said[r] - pushed[2 * r] - pushed[2 * r + 1] for r in 0..t.rows()]
+        for s in start { assert std.f64.abs(s - start[0]) < 1e-9 }
+        assert (try m.effects(t, "x")).err() is .Some(.WrongTask)
+    }
+    let b = train(t, Training { target: "sold", learner: .Boost { rounds: 9 } })?
+    let (said, pushed) = (b.chances(t, "no")?, b.effects(t, "no")?)
+    let start = [std.f64.ln(said[r] / (1.0 - said[r])) - pushed[2 * r] - pushed[2 * r + 1] for r in 0..t.rows()]
+    for s in start { assert std.f64.abs(s - start[0]) < 1e-9 }
+}
+
+test "boosting options are checked" {
+    let t = small()?
+    for l in [Learner.Boost { rounds: 0 }, Learner.Boost { rate: 0.0 }, Learner.Boost { rate: std.f64.NAN }, Learner.Boost { leaf: 0 }] {
+        assert (try train(t, Training { target: "sold", learner: l })).err() is .Some(.BadOption { .. })
+    }
+}

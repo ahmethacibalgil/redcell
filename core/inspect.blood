@@ -1,0 +1,288 @@
+/// A first look at a table.
+namespace redcell
+
+pub fn Table.head(t: Table, n: u64) -> Table { span(t, 0, std.num.min(n, t.rows)) }
+
+pub fn Table.tail(t: Table, n: u64) -> Table { span(t, t.rows - std.num.min(n, t.rows), t.rows) }
+
+/// `n` different rows, drawn by chance. One seed always draws the same rows.
+pub fn Table.sample(t: Table, n: u64, seed: u64) -> Table fails { Error } {
+    if n > t.rows { fail .Shape { expected: t.rows, actual: n } }
+    let order = shuffled(t.rows, seed)
+    order.truncate(n)
+    t.take(order)?
+}
+
+/// The numbers from 0 up to `n` in an order drawn from the seed.
+priv fn shuffled(n: u64, seed: u64) -> Vec<u64> {
+    let order = [i for i in 0..n]
+    let state = seed
+    for i in 0..n {
+        let left = n - i
+        let j = i + below(mut state, left)
+        order.swap(i, j)
+    }
+    order
+}
+
+/// A fair draw below `n`: draws that would favour small numbers are thrown away.
+@overflow(wrap) priv fn below(mut state: u64, n: u64) -> u64 {
+    let limit = std.u64.MAX - std.u64.MAX % n
+    while true {
+        let x = next(mut state)
+        if x < limit { return x % n }
+    }
+    0
+}
+
+/// SplitMix64.
+@overflow(wrap) priv fn next(mut state: u64) -> u64 {
+    state = state + 0x9E37_79B9_7F4A_7C15
+    let z = state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+/// The table as text in even columns. Beyond `rows` it only says how many are left.
+pub fn Table.show(t: Table, rows: u64) -> str {
+    let shown = std.num.min(rows, t.rows)
+    let texts: Vec<Vec<str>> = []
+    for c in t.columns {
+        let column: Vec<str> = [c.name.clone()]
+        for r in 0..shown { column.push(if c.data.is_missing(r) { "-" } else { short(c.data.at(r)) }) }
+        texts.push(move column)
+    }
+    let widths: Vec<u64> = []
+    for column in texts {
+        let width: u64 = 0
+        for s in column { width = std.num.max(width, letters(s)) }
+        widths.push(width)
+    }
+    let out = ""
+    for r in 0..shown + 1 {
+        for i in 0..texts.len() {
+            let s = texts[i][r]
+            let space = " ".repeat(widths[i] - letters(s))
+            if i > 0 { out.push("  ") }
+            // Numbers line up on the right, all else on the left.
+            if t.columns[i].data is .Numbers(_) { out.push("${space}${s}") } else { out.push("${s}${space}") }
+        }
+        out.push("\n")
+    }
+    if shown < t.rows { out.push("... ${t.rows - shown} more rows\n") }
+    out
+}
+
+priv fn letters(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// Six digits are enough to look at.
+priv fn short(c: Cell) -> str {
+    let .Number(x) = c else { return c.text().replace("\n", " ") }
+    let size = std.f64.abs(x)
+    if size == 0.0 || size >= 1e15 || size < 1e-4 { return number_text(x) }
+    let scale: f64 = 1.0
+    while size * scale < 1e5 { scale *= 10.0 }
+    number_text(std.f64.round(x * scale) / scale)
+}
+
+/// One row per column: its kind, and how many cells are there and missing.
+pub fn Table.info(t: Table) -> Table fails { Error } {
+    let names: Vec<Option<str>> = []
+    let kinds: Vec<Option<str>> = []
+    let present_counts: Vec<f64> = []
+    let missing: Vec<f64> = []
+    let share: Vec<f64> = []
+    let distinct: Vec<f64> = []
+    for c in t.columns {
+        let gone = c.data.missing()
+        names.push(.Some(c.name.clone()))
+        kinds.push(.Some(c.data.kind()))
+        present_counts.push((t.rows - gone).to_f64())
+        missing.push(gone.to_f64())
+        share.push(if t.rows == 0 { 0.0 } else { 100.0 * gone.to_f64() / t.rows.to_f64() })
+        distinct.push(counted(c.data).len().to_f64())
+    }
+    let out = Table.new()
+    out.put("column", .Texts(names))?
+    out.put("kind", .Texts(kinds))?
+    out.put("present", .Numbers(present_counts))?
+    out.put("missing", .Numbers(missing))?
+    out.put("missing %", .Numbers(share))?
+    out.put("distinct", .Numbers(distinct))?
+    out
+}
+
+/// One row per column of numbers: count, mean, deviation, quartiles, skew and tails.
+pub fn Table.describe(t: Table) -> Table fails { Error } {
+    let names: Vec<Option<str>> = []
+    let stats: Vec<Vec<f64>> = [[], [], [], [], [], [], [], [], [], []]
+    for c in t.columns {
+        let .Numbers(v) = c.data else { continue }
+        let s = sorted(v)
+        names.push(.Some(c.name.clone()))
+        let row: Vec<f64> = [s.len().to_f64(), mean(s), deviation(s), quantile_sorted(s, 0.0), quantile_sorted(s, 0.25), quantile_sorted(s, 0.5), quantile_sorted(s, 0.75), quantile_sorted(s, 1.0), skewness(s), kurtosis(s)]
+        for i in 0..row.len() { stats[i].push(row[i]) }
+    }
+    let labels = ["count", "mean", "std", "min", "25%", "50%", "75%", "max", "skew", "kurtosis"]
+    let out = Table.new()
+    out.put("column", .Texts(names))?
+    for i in 0..labels.len() { out.put(labels[i], .Numbers(stats[i].clone()))? }
+    out
+}
+
+/// One row per column of text or flags: count, distinct values, and the most common one.
+pub fn Table.describe_texts(t: Table) -> Table fails { Error } {
+    let names: Vec<Option<str>> = []
+    let count: Vec<f64> = []
+    let distinct: Vec<f64> = []
+    let top: Vec<Option<str>> = []
+    let times: Vec<f64> = []
+    for c in t.columns {
+        if c.data is .Numbers(_) { continue }
+        let found = counted(c.data)
+        names.push(.Some(c.name.clone()))
+        count.push((t.rows - c.data.missing()).to_f64())
+        distinct.push(found.len().to_f64())
+        if found.is_empty() {
+            top.push(.None)
+            times.push(0.0)
+        } else {
+            top.push(.Some(found[0].0.text()))
+            times.push(found[0].1.to_f64())
+        }
+    }
+    let out = Table.new()
+    out.put("column", .Texts(names))?
+    out.put("count", .Numbers(count))?
+    out.put("distinct", .Numbers(distinct))?
+    out.put("top", .Texts(top))?
+    out.put("times", .Numbers(times))?
+    out
+}
+
+/// The different cells of a column and how often each occurs, most common first. Missing cells do not count.
+priv fn counted(d: Data) -> Vec<(Cell, u64)> {
+    let seen = Map.new<str, u64>()
+    let out: Vec<(Cell, u64)> = []
+    for i in 0..d.len() {
+        if d.is_missing(i) { continue }
+        let cell = d.at(i)
+        let key = key_of(cell)
+        if seen.lookup(key) is .Some(at) { out[at].1 += 1 }
+        else {
+            seen.insert(move key, out.len())
+            out.push((move cell, 1))
+        }
+    }
+    // The sort is stable, so a tie goes to the value seen first.
+    out.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+    out
+}
+
+/// The different values of a column in the order they appear.
+pub fn Table.unique(t: Table, name: str) -> Vec<Cell> fails { Error } {
+    let d = t.data(name)?
+    let seen = Set.new<str>()
+    let out: Vec<Cell> = []
+    for i in 0..d.len() {
+        if d.is_missing(i) { continue }
+        let cell = d.at(i)
+        if seen.insert(key_of(cell)) { out.push(move cell) }
+    }
+    out
+}
+
+/// Each value of a column, how often it occurs and its share in percent, most common first.
+/// For a column that is itself called `count`, the second column is `count 2`.
+pub fn Table.value_counts(t: Table, name: str) -> Table fails { Error } {
+    let d = t.data(name)?
+    let found = counted(d)
+    let total: u64 = 0
+    for f in found { total += f.1 }
+    let out = Table.new()
+    out.put(name, gather([f.0.clone() for f in found], d.kind()))?
+    out.put(free_name(out.names(), "count"), .Numbers([f.1.to_f64() for f in found]))?
+    out.put(free_name(out.names(), "share %"), .Numbers([100.0 * f.1.to_f64() / total.to_f64() for f in found]))?
+    out
+}
+
+/// A column of these cells. Mixed kinds become text. Without any value the column gets this kind.
+priv fn gather(cells: [Cell], kind: str) -> Data {
+    let (numbers, flags, texts) = (0u64, 0u64, 0u64)
+    for c in cells {
+        match c { .Number(_) => numbers += 1, .Flag(_) => flags += 1, .Text(_) => texts += 1, .Missing => {} }
+    }
+    let is_empty = numbers + flags + texts == 0
+    if texts == 0 && flags == 0 && (numbers > 0 || kind == "number") {
+        let out: Vec<f64> = []
+        for c in cells { out.push(if c is .Number(x) { x } else { std.f64.NAN }) }
+        return .Numbers(out)
+    }
+    if texts == 0 && numbers == 0 && !(is_empty && kind == "text") {
+        let out: Vec<Option<bool>> = []
+        for c in cells { out.push(if c is .Flag(b) { .Some(b) } else { .None }) }
+        return .Flags(out)
+    }
+    let out: Vec<Option<str>> = []
+    for c in cells { out.push(if c is .Missing { .None } else { .Some(c.text()) }) }
+    .Texts(out)
+}
+
+@derive(Copy, Eq, Show) pub enum Link {
+    /// How close the numbers are to a straight line.
+    Straight
+    /// How close they are to any steady rise or fall. Outliers matter less.
+    Ranked
+}
+
+/// The correlation of every two columns of numbers. The first column holds their names.
+pub fn Table.correlations(t: Table, link: Link) -> Table fails { Error } {
+    let names: Vec<str> = []
+    let columns: Vec<Vec<f64>> = []
+    for c in t.columns {
+        if c.data is .Numbers(v) {
+            names.push(c.name.clone())
+            columns.push(v.clone())
+        }
+    }
+    let out = Table.new()
+    let labels: Vec<Option<str>> = []
+    for n in names { labels.push(.Some(n.clone())) }
+    out.put(free_name(names, "column"), .Texts(labels))?
+    for i in 0..names.len() {
+        let line: Vec<f64> = []
+        for j in 0..names.len() {
+            let (x, y) = both(columns[i], columns[j])
+            line.push(match link { .Straight => correlation(x, y)?, .Ranked => correlation(ranks(x), ranks(y))? })
+        }
+        out.put(names[i], .Numbers(line))?
+    }
+    out
+}
+
+/// The rows whose number lies more than `reach` times the middle half's width outside of it. 1.5 is usual.
+pub fn Table.outliers(t: Table, name: str, reach: f64) -> Vec<u64> fails { Error } {
+    if !(reach >= 0.0) { fail .BadOption { name: "reach" } }
+    let v = t.numbers(name)?
+    let s = sorted(v)
+    let (low, high) = (quantile_sorted(s, 0.25), quantile_sorted(s, 0.75))
+    let margin = reach * (high - low)
+    let out: Vec<u64> = []
+    for i in 0..v.len() { if v[i] < low - margin || v[i] > high + margin { out.push(i) } }
+    out
+}
+
+/// The rows that repeat an earlier one in these columns. No names means all columns.
+pub fn Table.repeats(t: Table, names: [str]) -> Vec<u64> fails { Error } {
+    let columns = if names.len() == 0 { [i for i in 0..t.columns.len()] } else { columns_at(t, names)? }
+    let seen = Set.new<str>()
+    let out: Vec<u64> = []
+    let keys = row_keys(t, columns)
+    for r in 0..keys.len() { if !seen.insert(keys[r].clone()) { out.push(r) } }
+    out
+}

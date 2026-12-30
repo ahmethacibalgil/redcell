@@ -1,0 +1,134 @@
+namespace redcell
+
+priv fn read(text: str) -> Table fails { Error } { parse_csv(std.bytes.of_str(text), CsvReader {})? }
+
+test "a column is numbers only if nothing would be lost" {
+    let t = read("zip,account,n,ok,mixed\n00712,1234567890123456789,1.5,True,1\n34000,1,NA,false,x\n")?
+    let kinds: Vec<str> = []
+    for n in t.names() { kinds.push(t.data(n)?.kind()) }
+    assert kinds == ["text", "text", "number", "flag", "text"]
+    assert t.cell("zip", 0)? == .Text("00712")
+    assert t.cell("n", 1)? == .Missing
+}
+
+test "quotes, line breaks inside them, a byte order mark and CRLF" {
+    let t = read("\u{feff}name,note\r\n\"Kaya, Ali\",\"two\nlines \"\"here\"\"\"\r\n")?
+    assert t.rows() == 1
+    assert t.cell("name", 0)? == .Text("Kaya, Ali")
+    assert t.cell("note", 0)? == .Text("two\nlines \"here\"")
+}
+
+test "what is written reads back the same" {
+    let t = read("a,b,c\n\"x,1\",2.5,true\n\"q\"\"q\",,false\n")?
+    let again = read(t.csv())?
+    assert again.csv() == t.csv()
+    assert again.cell("a", 1)? == .Text("q\"q")
+    assert again.cell("b", 1)? == .Missing
+}
+
+test "broken files are refused" {
+    assert (try read("a,b\n1\n")).err() is .Some(.Ragged { line: 2, expected: 2, actual: 1 })
+    assert (try read("a,a\n1,2\n")).err() is .Some(.DuplicateColumn { .. })
+    assert (try read("a\n\"open\n")).err() is .Some(.BadCsv { .. })
+    let bytes: [u8] = [97, 10, 255, 10]
+    assert (try parse_csv(bytes, CsvReader {})).err() is .Some(.NotUtf8 { .. })
+}
+
+test "an empty file and a file with only a header" {
+    assert read("")?.width() == 0
+    let t = read("a,b\n")?
+    assert t.rows() == 0 && t.width() == 2
+    assert t.describe()?.numbers("count")? == [0.0, 0.0]
+    assert t.info()?.rows() == 2
+}
+
+test "filter reads cells by name" {
+    let t = read("name,age\nAda,36\nCan,\nEce,20\n")?
+    let old = t.filter { r => r.number("age")? > 30.0 }?
+    assert old.rows() == 1
+    assert old.cell("name", 0)? == .Text("Ada")
+    assert (try t.filter { r => r.number("agee")? > 30.0 }).err() is .Some(.NoColumn { .. })
+    assert t.rows() == 3
+}
+
+test "repeated rows" {
+    let t = read("a,b\n1,x\n1,x\n1,y\n,\n,\n")?
+    assert t.repeats([])? == [1, 4]
+    assert t.drop_repeats(["a"])?.rows() == 2
+}
+
+test "text is tidied and dates are split" {
+    let t = read("who,day\n  Ali   Can ,2026-12-29\nEce,2024-02-29T10:00\n,\n")?
+    assert t.tidy("who")?.cell("who", 0)? == .Text("Ali Can")
+    let d = t.date_parts("day", .Refuse)?
+    assert d.cell("day weekday", 0)? == .Number(2.0)
+    assert d.cell("day weekday", 1)? == .Number(4.0)
+    assert d.cell("day year", 2)? == .Missing
+    let bad = read("day\n2025-02-29\n")?
+    assert (try bad.date_parts("day", .Refuse)).err() is .Some(.BadCell { row: 0, .. })
+    assert bad.date_parts("day", .Missing)?.cell("day day", 0)? == .Missing
+}
+
+test "changing kinds" {
+    let t = read("n\n12\nx\n")?
+    assert (try t.to_numbers("n", .Refuse)).err() is .Some(.BadCell { row: 1, .. })
+    assert t.to_numbers("n", .Missing)?.cell("n", 0)? == .Number(12.0)
+    assert t.replace("n", .Text("x"), .Missing)?.drop_missing([])?.rows() == 1
+}
+
+test "columns are chosen, dropped and renamed" {
+    let t = read("a,b,c\n1,2,3\n")?
+    assert t.select(["c", "a"])?.names() == ["c", "a"]
+    assert t.drop(["b"])?.names() == ["a", "c"]
+    assert t.rename("a", "z")?.names() == ["z", "b", "c"]
+    assert (try t.rename("a", "b")).err() is .Some(.DuplicateColumn { .. })
+}
+
+test "ranges hold their lower edge" {
+    let t = read("age\n17\n18\n64.5\n65\n")?.ranges("age", [0.0, 18.0, 65.0], "group")?
+    assert t.csv() == "age,group\n17,0-18\n18,18-65\n64.5,18-65\n65,\n"
+}
+
+test "melt undoes pivot" {
+    let t = read("k,x,y\na,1,2\nb,3,4\n")?
+    assert t.melt(["k"])?.csv() == "k,name,value\na,x,1\nb,x,3\na,y,2\nb,y,4\n"
+    assert t.melt(["k"])?.pivot("k", "name", "value", .Total)?.csv() == t.csv()
+}
+
+test "append matches columns by name" {
+    let t = read("a,b\n1,x\n")?.append(read("b,a\ny,2\n")?)?
+    assert t.csv() == "a,b\n1,x\n2,y\n"
+}
+
+test "a missing key joins nothing" {
+    let t = read("k,v\na,1\n,2\n")?
+    assert t.join(read("k,w\n,9\na,8\n")?, ["k"], .Both)?.csv() == "k,v,w\na,1,8\n"
+    assert t.join(read("k,v\nb,5\n")?, ["k"], .All)?.csv() == "k,v,v 2\na,1,\n,2,\nb,,5\n"
+}
+
+test "a sample has no row twice and depends only on the seed" (seed: u64) {
+    let v = shuffled(50, seed)
+    assert v == shuffled(50, seed)
+    v.sort()
+    assert v == [i for i in 0..50u64]
+}
+
+test "the printed table lines up" {
+    let t = read("name,n\nİzmir,1.23456789\nX,\n")?
+    assert t.show(1) == "name         n\nİzmir  1.23457\n... 1 more rows\n"
+}
+
+test "any text survives a trip through CSV" (seed: u64, mut tape: std.Tape) {
+    let letters = ["a", ",", "\"", "\n", "\r", " ", "İ", "1"]
+    let cells: Vec<Option<str>> = [.Some("start")]
+    for _ in 0..tape.pick(6) {
+        let s = "x"
+        for _ in 0..tape.pick(6) { s.push(letters[tape.pick(8)]) }
+        cells.push(.Some(s))
+    }
+    let t = Table.new()
+    t.put("c", .Texts(cells))?
+    let again = read(t.csv())?
+    assert again.rows() == t.rows()
+    for r in 0..t.rows() { assert again.cell("c", r)? == t.cell("c", r)? }
+}

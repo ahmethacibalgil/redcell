@@ -1,0 +1,141 @@
+/// Sums and ranks over the numbers of a column. Every one skips NaN.
+namespace redcell
+
+priv fn present(v: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for x in v { if !std.f64.is_nan(x) { out.push(x) } }
+    out
+}
+
+priv fn compare(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn sorted(v: [f64]) -> Vec<f64> {
+    let out = present(v)
+    out.sort_by { a, b => compare(a, b) }
+    out
+}
+
+/// NaN when there are no numbers, as for all of these.
+pub fn mean(v: [f64]) -> f64 {
+    let n: u64 = 0
+    let total: f64 = 0.0
+    let has_infinity = false
+    let first = std.f64.NAN
+    let is_flat = true
+    for x in v {
+        if std.f64.is_nan(x) { continue }
+        n += 1
+        total += x
+        if n == 1 { first = x }
+        if x != first { is_flat = false }
+        if std.f64.is_infinite(x) { has_infinity = true }
+    }
+    if n == 0 { return std.f64.NAN }
+    // Rounding must not give equal numbers a mean beside them, as they would then seem to vary.
+    if is_flat { return first }
+    if std.f64.is_finite(total) || has_infinity { return total / n.to_f64() }
+    // The sum is too large to hold, but the mean is not.
+    let small: f64 = 0.0
+    for x in v { if !std.f64.is_nan(x) { small += x / n.to_f64() } }
+    small
+}
+
+/// The sum of the distances to the mean, each to this power.
+priv fn moment(v: [f64], power: u64) -> f64 {
+    let m = mean(v)
+    let total: f64 = 0.0
+    for x in v {
+        if !std.f64.is_nan(x) {
+            let part: f64 = 1.0
+            for _ in 0..power { part *= x - m }
+            total += part
+        }
+    }
+    total
+}
+
+/// The sample variance, which divides by one less than the count.
+pub fn variance(v: [f64]) -> f64 {
+    let n = present(v).len()
+    if n < 2 { std.f64.NAN } else { moment(v, 2) / (n - 1).to_f64() }
+}
+
+pub fn deviation(v: [f64]) -> f64 { std.f64.sqrt(variance(v)) }
+
+/// The value below which this share of the numbers lies, on a straight line between neighbours.
+pub fn quantile(v: [f64], share: f64) -> f64 { quantile_sorted(sorted(v), share) }
+
+priv fn quantile_sorted(v: [f64], share: f64) -> f64 {
+    if v.len() == 0 || !(share >= 0.0 && share <= 1.0) { return std.f64.NAN }
+    let at = share * (v.len() - 1).to_f64()
+    let low = std.f64.floor(at).to_u64()
+    let high = std.num.min(low + 1, v.len() - 1)
+    let part = at - low.to_f64()
+    if part == 0.0 || v[low] == v[high] { return v[low] }
+    let gap = v[high] - v[low]
+    if std.f64.is_finite(gap) { v[low] + gap * part } else { v[low] * (1.0 - part) + v[high] * part }
+}
+
+pub fn median(v: [f64]) -> f64 { quantile(v, 0.5) }
+
+/// How far the numbers lean to one side: above 0 with a long tail of high values. Corrected for small samples.
+pub fn skewness(v: [f64]) -> f64 {
+    let n = present(v).len().to_f64()
+    let m2 = moment(v, 2) / n
+    if !(n >= 3.0) { return std.f64.NAN }
+    if m2 == 0.0 { return 0.0 }
+    let g = (moment(v, 3) / n) / (m2 * std.f64.sqrt(m2))
+    g * std.f64.sqrt(n * (n - 1.0)) / (n - 2.0)
+}
+
+/// How heavy the tails are: 0 for a bell curve. Corrected for small samples.
+pub fn kurtosis(v: [f64]) -> f64 {
+    let n = present(v).len().to_f64()
+    let m2 = moment(v, 2) / n
+    if !(n >= 4.0) { return std.f64.NAN }
+    if m2 == 0.0 { return 0.0 }
+    let g = (moment(v, 4) / n) / (m2 * m2) - 3.0
+    (n - 1.0) / ((n - 2.0) * (n - 3.0)) * ((n + 1.0) * g + 6.0)
+}
+
+/// The place of each number in order, from 1. Equal numbers share the mean of their places.
+pub fn ranks(v: [f64]) -> Vec<f64> {
+    let order: Vec<u64> = []
+    for i in 0..v.len() { if !std.f64.is_nan(v[i]) { order.push(i) } }
+    order.sort_by { a, b => compare(v[a], v[b]) }
+    let out: Vec<f64> = Vec.filled(v.len(), std.f64.NAN)
+    let i: u64 = 0
+    while i < order.len() {
+        let j = i + 1
+        while j < order.len() && v[order[j]] == v[order[i]] { j += 1 }
+        for k in i..j { out[order[k]] = (i + 1 + j).to_f64() / 2.0 }
+        i = j
+    }
+    out
+}
+
+/// How closely two columns follow one straight line, from -1 to 1. Uses the rows where both have a number.
+pub fn correlation(a: [f64], b: [f64]) -> f64 fails { Error } {
+    if a.len() != b.len() { fail .Shape { expected: a.len(), actual: b.len() } }
+    let (x, y) = both(a, b)
+    if x.len() < 2 { return std.f64.NAN }
+    let (mx, my) = (mean(x), mean(y))
+    let sxy: f64 = 0.0
+    for i in 0..x.len() { sxy += (x[i] - mx) * (y[i] - my) }
+    let scale = std.f64.sqrt(moment(x, 2)) * std.f64.sqrt(moment(y, 2))
+    if scale == 0.0 { std.f64.NAN } else { std.f64.clamp(sxy / scale, -1.0, 1.0) }
+}
+
+priv fn both(a: [f64], b: [f64]) -> (Vec<f64>, Vec<f64>) {
+    let x: Vec<f64> = []
+    let y: Vec<f64> = []
+    for i in 0..a.len() {
+        if !std.f64.is_nan(a[i]) && !std.f64.is_nan(b[i]) {
+            x.push(a[i])
+            y.push(b[i])
+        }
+    }
+    (x, y)
+}

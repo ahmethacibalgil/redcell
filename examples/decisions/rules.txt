@@ -1,0 +1,8 @@
+# The first rule that says yes decides. One rule per line: what to do, a colon, and a CEL condition.
+# chance is what the model gives for a sale within 90 days. flat holds the columns of the table.
+# A missing cell is null, so write flat.sea_view == true, which null is not.
+call the owner today: chance >= 0.8 && flat.price >= 150000
+advertise: chance >= 0.6 && (flat.sea_view == true || flat.town in ['Oba', 'Kestel'])
+ask for a lower price: chance < 0.4 && flat.price / flat.area > 1500.0
+ask for the age: flat.age == null
+wait: true

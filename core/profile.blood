@@ -1,0 +1,106 @@
+/// One page that shows what is in a table and what looks wrong with it.
+namespace redcell
+
+/// The first rows as an HTML table.
+pub fn Table.html(t: Table, rows: u64) -> str {
+    let out = "<div class=\"scroll\"><table><tr>"
+    for c in t.columns { out.push("<th>${escape(c.name)}</th>") }
+    out.push("</tr>")
+    for r in 0..std.num.min(rows, t.rows) {
+        out.push("<tr>")
+        for c in t.columns {
+            if c.data.is_missing(r) { out.push("<td class=\"gone\">-</td>") }
+            else if c.data is .Numbers(_) { out.push("<td class=\"n\">${short(c.data.at(r))}</td>") }
+            else { out.push("<td>${escape(clipped(c.data.at(r).text(), 60))}</td>") }
+        }
+        out.push("</tr>")
+    }
+    out.push("</table></div>")
+    out
+}
+
+/// What a careful reader would want to know before trusting the table, in plain words.
+pub fn Table.warnings(t: Table) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    if t.rows == 0 { return ["There are no rows."] }
+    let again = t.repeats([])?.len()
+    if again > 0 { out.push("$again rows repeat an earlier row.") }
+    for c in t.columns {
+        let gone = c.data.missing()
+        if gone == t.rows {
+            out.push("${c.name} is empty.")
+            continue
+        }
+        let part = 100.0 * gone.to_f64() / t.rows.to_f64()
+        if part >= 5.0 { out.push("${c.name} misses ${short(.Number(std.f64.round(part)))}% of its values.") }
+        let different = counted(c.data).len()
+        if different == 1 && t.rows > 1 { out.push("${c.name} has the same value everywhere, so it teaches nothing.") }
+        if c.data is .Texts(v) {
+            let plain = Set.new<str>()
+            for s in v { if s is .Some(x) { let _ = plain.insert(std.text.lower(one_spaced(x))) } }
+            if plain.len() < different { out.push("${c.name} has values that differ only in spaces or capitals. `tidy` removes extra spaces.") }
+        }
+        if c.data is .Texts(_) && different == t.rows - gone && different > 20 { out.push("${c.name} is different in every row, like a name or a number plate. Leave it out of a model.") }
+        if c.data is .Numbers(v) {
+            let lean = skewness(v)
+            if std.f64.abs(lean) > 2.0 { out.push("${c.name} has a long tail (skew ${short(.Number(std.f64.round(lean * 10.0) / 10.0))}). The median describes it better than the mean.") }
+        }
+    }
+    let links = t.correlations(.Straight)?
+    for i in 0..links.rows {
+        for j in i + 1..links.rows {
+            if links.columns[j + 1].data.at(i) is .Number(v) {
+                if std.f64.abs(v) >= 0.95 { out.push("${links.columns[i + 1].name} and ${links.columns[j + 1].name} say almost the same (correlation ${trim(v)}).") }
+            }
+        }
+    }
+    out
+}
+
+const LOOK: str = "body{margin:0;background:#fafafa;color:#191919;font:15px/1.5 system-ui,sans-serif}main{max-width:1080px;margin:0 auto;padding:32px 20px 64px}h1{font-size:26px;line-height:1.2;margin:0 0 4px}h2{font-size:18px;margin:36px 0 12px}p{margin:0;color:#666}.grid2{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,460px),1fr));gap:20px;align-items:start}.hs{width:100%;height:auto;display:block;border-radius:8px}.scroll{overflow-x:auto}table{border-collapse:collapse;font-size:13px}th,td{padding:4px 14px 4px 0;text-align:left;border-bottom:1px solid #e6e6e6;white-space:nowrap}th{font-weight:500;color:#666}.n{text-align:right;font-variant-numeric:tabular-nums}.gone{color:#999}ul{margin:0;padding-left:20px}#tip{position:fixed;pointer-events:none;background:#191919;color:#fff;font-size:13px;padding:4px 9px;border-radius:5px;max-width:320px;display:none;z-index:2}@media(prefers-color-scheme:dark){body{background:#111;color:#efefef}p,th{color:#9c9c9c}th,td{border-color:#333}#tip{background:#efefef;color:#191919}}"
+
+/// Browsers show a title late and small, so the page shows it itself.
+const TIP: str = "const tip=document.getElementById('tip');for(const t of document.querySelectorAll('svg title')){t.parentNode.dataset.tip=t.textContent;t.remove()}addEventListener('pointermove',e=>{const m=e.target.closest&&e.target.closest('[data-tip]');if(!m){tip.style.display='none';return}tip.textContent=m.dataset.tip;tip.style.display='block';tip.style.left=Math.min(e.clientX+14,innerWidth-tip.offsetWidth-8)+'px';tip.style.top=Math.min(e.clientY+14,innerHeight-tip.offsetHeight-8)+'px'})"
+
+priv fn page_of(title: str, body: str) -> str {
+    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>${escape(title)}</title><style>${LOOK}</style></head><body><main><h1>${escape(title)}</h1>${body}</main><div id=\"tip\"></div><script>${TIP}</script></body></html>"
+}
+
+/// Charts on one page, with a tooltip on every mark.
+pub fn page(title: str, charts: [Chart]) -> str {
+    let body = "<div class=\"grid2\" style=\"margin-top:24px\">"
+    for c in charts { body.push(c.svg()) }
+    body.push("</div>")
+    page_of(title, body)
+}
+
+/// Everything step one has to say about a table, on one page.
+pub fn Table.profile(t: Table, title: str) -> str fails { Error } {
+    let gone: u64 = 0
+    for c in t.columns { gone += c.data.missing() }
+    let body = "<p>${t.rows} rows, ${t.columns.len()} columns, $gone missing cells.</p><h2>Worth a look</h2>"
+    let found = t.warnings()?
+    if found.is_empty() { body.push("<p>Nothing stands out.</p>") }
+    else {
+        body.push("<ul>")
+        for w in found { body.push("<li>${escape(w)}</li>") }
+        body.push("</ul>")
+    }
+    body.push("<h2>First rows</h2>${t.html(8)}<h2>Columns</h2>${t.info()?.html(1000)}")
+    let numbers = t.describe()?
+    if numbers.rows > 0 { body.push("<h2>Numbers</h2>${numbers.html(1000)}") }
+    let texts = t.describe_texts()?
+    if texts.rows > 0 { body.push("<h2>Texts and flags</h2>${texts.html(1000)}") }
+    body.push("<h2>Shapes</h2><div class=\"grid2\">")
+    for c in t.columns {
+        if c.data.missing() == t.rows { continue }
+        if c.data is .Numbers(v) { if !finite(v).is_empty() { body.push(t.histogram(c.name)?.svg()) } }
+        else {
+            let top = t.value_counts(c.name)?.head(10)
+            body.push(Chart { title: "Most common: ${c.name}", ..top.bars(c.name, top.columns[1].name)? }.svg())
+        }
+    }
+    body.push("</div>")
+    if numbers.rows >= 2 && numbers.rows <= 20 { body.push("<h2>Links</h2><div style=\"max-width:640px\">${t.heat(.Straight)?.svg()}</div>") }
+    page_of(title, body)
+}

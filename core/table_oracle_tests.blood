@@ -1,0 +1,145 @@
+/// Written by tools/table_oracle.py from the answers of pandas 3.1.2. Do not edit.
+namespace redcell
+
+priv const PEOPLE: str = r#"city,age,income,score
+,23,1689.57,0
+Alanya,56,1254.87,2
+Alanya,25,2250.06,3
+İzmir,64,2348.30,5
+İzmir,61,NA,0
+,26,5118.03,1
+Alanya,47,NA,1
+İzmir,33,7205.06,0
+,30,176.24,1
+İzmir,42,6006.18,4
+Alanya,68,2827.80,2
+Alanya,58,2427.16,2
+Alanya,61,2404.68,3
+İzmir,25,4872.53,3
+Alanya,64,6356.42,2
+Alanya,54,344.47,1
+İzmir,66,NA,3
+Ankara,,1044.81,3
+,,534.76,1
+,75,4226.91,4
+,,11731.96,4
+Alanya,54,3731.70,1
+İzmir,20,10032.29,2
+,51,3996.74,3
+İzmir,20,2668.36,4
+Ankara,74,13341.77,2
+Ankara,,1621.96,5
+İzmir,18,810.73,5
+Alanya,68,5658.82,5
+Ankara,48,17325.35,3
+Alanya,,2459.61,3
+Ankara,,2197.02,4
+İzmir,43,1175.46,5
+,69,924.12,0
+Ankara,31,3008.43,4
+Ankara,21,2284.74,5
+İzmir,51,NA,5
+İzmir,72,1985.09,4
+Ankara,,16239.59,0
+İzmir,32,3410.76,5
+"#
+
+priv fn same(got: [f64], want: [f64]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if std.f64.is_nan(got[i]) != std.f64.is_nan(want[i]) { return false }
+        if std.f64.abs(got[i] - want[i]) > 1e-9 * std.f64.max(1.0, std.f64.abs(want[i])) { return false }
+    }
+    true
+}
+
+priv fn people() -> Table fails { Error } { parse_csv(std.bytes.of_str(PEOPLE), CsvReader {})? }
+
+test "pandas agrees: describe" {
+    let t = people()?
+    let d = t.describe()?
+    assert same(d.numbers("count")?, [33.0, 36.0, 40.0])
+    assert same(d.numbers("mean")?, [46.96969696969697, 4324.787499999999, 2.75])
+    assert same(d.numbers("std")?, [18.65389511684632, 4324.444603983516, 1.6908501882113505])
+    assert same(d.numbers("min")?, [18.0, 176.24, 0.0])
+    assert same(d.numbers("25%")?, [30.0, 1672.6675, 1.0])
+    assert same(d.numbers("50%")?, [51.0, 2563.985, 3.0])
+    assert same(d.numbers("75%")?, [64.0, 5253.2275, 4.0])
+    assert same(d.numbers("max")?, [75.0, 17325.35, 5.0])
+    assert same(d.numbers("skew")?, [-0.14626092144121772, 1.784354951938557, -0.1884387324759724])
+    assert same(d.numbers("kurtosis")?, [-1.4293736633901089, 2.6506041838897465, -1.173301427449437])
+}
+
+test "pandas agrees: pearson correlation" {
+    let t = people()?
+    let c = t.correlations(.Straight)?
+    assert same(c.numbers("age")?, [1.0, 0.09411031459557988, -0.06232962130952185])
+    assert same(c.numbers("income")?, [0.09411031459557988, 1.0, -0.14990894640386282])
+    assert same(c.numbers("score")?, [-0.06232962130952185, -0.14990894640386282, 1.0])
+}
+
+test "pandas agrees: spearman correlation" {
+    let t = people()?
+    let c = t.correlations(.Ranked)?
+    assert same(c.numbers("age")?, [1.0, 0.10671597835868868, -0.07892198886830055])
+    assert same(c.numbers("income")?, [0.10671597835868868, 1.0, -0.0407703863529412])
+    assert same(c.numbers("score")?, [-0.07892198886830055, -0.0407703863529412, 1.0])
+}
+
+test "pandas agrees: groupby" {
+    let t = people()?
+    let g = t.group(["city"], [("age", .Count), ("age", .Mean), ("income", .Total), ("income", .Deviation), ("income", .Median), ("score", .Distinct)])?
+    assert same(g.numbers("age count")?, [6.0, 10.0, 13.0, 4.0])
+    assert same(g.numbers("age mean")?, [45.666666666666664, 55.5, 42.07692307692308, 43.5])
+    assert same(g.numbers("income sum")?, [28398.329999999998, 29715.59, 40514.76, 57063.67])
+    assert same(g.numbers("income std")?, [3796.452202933069, 1841.6818718977138, 2952.9347862205004, 7148.246792850552])
+    assert same(g.numbers("income median")?, [2843.1549999999997, 2443.385, 3039.5600000000004, 2646.585])
+    assert same(g.numbers("score distinct")?, [4.0, 4.0, 5.0, 5.0])
+}
+
+test "pandas agrees: sort" {
+    let t = people()?
+    let s = t.sort([("score", .Down), ("age", .Up)])?
+    assert same(s.numbers("age")?, [18.0, 21.0, 32.0, 43.0, 51.0, 64.0, 68.0, std.f64.NAN, 20.0, 31.0, 42.0, 72.0, 75.0, std.f64.NAN, std.f64.NAN, 25.0, 25.0, 48.0, 51.0, 61.0, 66.0, std.f64.NAN, std.f64.NAN, 20.0, 56.0, 58.0, 64.0, 68.0, 74.0, 26.0, 30.0, 47.0, 54.0, 54.0, std.f64.NAN, 23.0, 33.0, 61.0, 69.0, std.f64.NAN])
+    assert same(s.numbers("score")?, [5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+}
+
+test "pandas agrees: fill" {
+    let t = people()?
+    assert same(t.fill("age", .Mean)?.numbers("age")?, [23.0, 56.0, 25.0, 64.0, 61.0, 26.0, 47.0, 33.0, 30.0, 42.0, 68.0, 58.0, 61.0, 25.0, 64.0, 54.0, 66.0, 46.96969696969697, 46.96969696969697, 75.0, 46.96969696969697, 54.0, 20.0, 51.0, 20.0, 74.0, 46.96969696969697, 18.0, 68.0, 48.0, 46.96969696969697, 46.96969696969697, 43.0, 69.0, 31.0, 21.0, 51.0, 72.0, 46.96969696969697, 32.0])
+    assert same(t.fill("age", .Median)?.numbers("age")?, [23.0, 56.0, 25.0, 64.0, 61.0, 26.0, 47.0, 33.0, 30.0, 42.0, 68.0, 58.0, 61.0, 25.0, 64.0, 54.0, 66.0, 51.0, 51.0, 75.0, 51.0, 54.0, 20.0, 51.0, 20.0, 74.0, 51.0, 18.0, 68.0, 48.0, 51.0, 51.0, 43.0, 69.0, 31.0, 21.0, 51.0, 72.0, 51.0, 32.0])
+    assert same(t.fill("age", .Above)?.numbers("age")?, [23.0, 56.0, 25.0, 64.0, 61.0, 26.0, 47.0, 33.0, 30.0, 42.0, 68.0, 58.0, 61.0, 25.0, 64.0, 54.0, 66.0, 66.0, 66.0, 75.0, 75.0, 54.0, 20.0, 51.0, 20.0, 74.0, 74.0, 18.0, 68.0, 48.0, 48.0, 48.0, 43.0, 69.0, 31.0, 21.0, 51.0, 72.0, 72.0, 32.0])
+    assert same(t.fill("age", .Below)?.numbers("age")?, [23.0, 56.0, 25.0, 64.0, 61.0, 26.0, 47.0, 33.0, 30.0, 42.0, 68.0, 58.0, 61.0, 25.0, 64.0, 54.0, 66.0, 75.0, 75.0, 75.0, 54.0, 54.0, 20.0, 51.0, 20.0, 74.0, 18.0, 18.0, 68.0, 48.0, 43.0, 43.0, 43.0, 69.0, 31.0, 21.0, 51.0, 72.0, 32.0, 32.0])
+    assert same(t.fill("income", .Between)?.numbers("income")?, [1689.57, 1254.87, 2250.06, 2348.3, 3733.165, 5118.03, 6161.545, 7205.06, 176.24, 6006.18, 2827.8, 2427.16, 2404.68, 4872.53, 6356.42, 344.47, 694.64, 1044.81, 534.76, 4226.91, 11731.96, 3731.7, 10032.29, 3996.74, 2668.36, 13341.77, 1621.96, 810.73, 5658.82, 17325.35, 2459.61, 2197.02, 1175.46, 924.12, 3008.43, 2284.74, 2134.915, 1985.09, 16239.59, 3410.76])
+}
+
+test "pandas agrees: pivot" {
+    let t = people()?
+    let p = t.pivot("score", "city", "income", .Mean)?
+    assert same(p.numbers("Alanya")?, [std.f64.NAN, 3216.5625, 2371.4500000000003, 5658.82, 2038.085, std.f64.NAN])
+    assert same(p.numbers("İzmir")?, [7205.06, 10032.29, 4872.53, 1936.3125, std.f64.NAN, 3553.2100000000005])
+    assert same(p.numbers("Ankara")?, [16239.59, 13341.77, 9185.08, 1953.35, std.f64.NAN, 2602.725])
+}
+
+test "pandas agrees: join" {
+    let t = people()?
+    let known = t.drop_missing(["city"])?
+    let other = parse_csv(std.bytes.of_str("city,code\nAlanya,7\nİzmir,35\nBursa,16\nAlanya,77\n"), CsvReader {})?
+    let j = known.join(other, ["city"], .Both)?
+    assert same(j.numbers("age")?, [56.0, 56.0, 25.0, 25.0, 64.0, 61.0, 47.0, 47.0, 33.0, 42.0, 68.0, 68.0, 58.0, 58.0, 61.0, 61.0, 25.0, 64.0, 64.0, 54.0, 54.0, 66.0, 54.0, 54.0, 20.0, 20.0, 18.0, 68.0, 68.0, std.f64.NAN, std.f64.NAN, 43.0, 51.0, 72.0, 32.0])
+    assert same(j.numbers("code")?, [7.0, 77.0, 7.0, 77.0, 35.0, 35.0, 7.0, 77.0, 35.0, 35.0, 7.0, 77.0, 7.0, 77.0, 7.0, 77.0, 35.0, 7.0, 77.0, 7.0, 77.0, 35.0, 7.0, 77.0, 35.0, 35.0, 35.0, 7.0, 77.0, 7.0, 77.0, 35.0, 35.0, 35.0, 35.0])
+    let l = known.join(other, ["city"], .Left)?
+    assert same(l.numbers("code")?, [7.0, 77.0, 7.0, 77.0, 35.0, 35.0, 7.0, 77.0, 35.0, 35.0, 7.0, 77.0, 7.0, 77.0, 7.0, 77.0, 35.0, 7.0, 77.0, 7.0, 77.0, 35.0, std.f64.NAN, 7.0, 77.0, 35.0, 35.0, std.f64.NAN, std.f64.NAN, 35.0, 7.0, 77.0, std.f64.NAN, 7.0, 77.0, std.f64.NAN, 35.0, std.f64.NAN, std.f64.NAN, 35.0, 35.0, std.f64.NAN, 35.0])
+    assert known.join(other, ["city"], .All)?.rows() == 44
+}
+
+test "pandas agrees: outliers" {
+    let t = people()?
+    assert t.outliers("income", 1.5)? == [20, 25, 29, 38]
+}
+
+test "pandas agrees: value counts" {
+    let t = people()?
+    let v = t.value_counts("city")?
+    assert same(v.numbers("count")?, [13.0, 11.0, 8.0])
+}

@@ -1,0 +1,31 @@
+namespace bench
+
+pub fn main() -> u8 fails { redcell.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let start = std.perf.now_ns()
+        let t = redcell.read_csv("bench.csv", redcell.CsvReader {})?
+        start = lap("read", start)?
+        let _ = t.describe()?
+        start = lap("describe", start)?
+        let _ = t.group(["city"], [("a", .Mean), ("b", .Median)])?
+        start = lap("group", start)?
+        let _ = t.sort([("a", .Up)])?
+        start = lap("sort", start)?
+        let _ = t.drop_repeats([])?
+        start = lap("repeats", start)?
+        let _ = redcell.train(t, redcell.Training { target: "label", learner: .Logistic {} })?
+        start = lap("logistic", start)?
+        let small = t.head(10000)
+        let _ = redcell.train(small, redcell.Training { target: "label", learner: .Forest { trees: 100 } })?
+        start = lap("forest, 10000 rows", start)?
+        let _ = redcell.train_wide(small, redcell.Training { target: "label", learner: .Forest { trees: 100 } })?
+        let _ = lap("forest on all cores", start)?
+        0
+    }
+}
+
+priv fn lap(name: str, start: u64) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ms = (std.perf.now_ns() - start) / 1000000
+    std.sys.Stdio.write_out("$name: $ms ms\n")?
+    std.perf.now_ns()
+}

@@ -1,0 +1,340 @@
+/// Learning from one table and answering for others.
+namespace redcell
+
+/// How to learn.
+@derive(Copy) pub enum Learner {
+    /// A straight line for numbers. `alpha` holds the weights back.
+    Line { alpha: f64 = 1.0 }
+    /// Chances for two or more classes. `alpha` holds the weights back.
+    Logistic { alpha: f64 = 1.0 }
+    /// The most common class, or the mean, of the `count` most similar rows.
+    Neighbors { count: u64 = 5 }
+    /// `depth` 0 means no limit. `leaf` is the least number of rows at the end of a path.
+    Tree { depth: u64 = 0, leaf: u64 = 1 }
+    Forest { trees: u64 = 100, depth: u64 = 0, leaf: u64 = 1, seed: u64 = 0 }
+    /// Small trees, each grown on the mistakes of those before it. A lower `rate` needs more `rounds`.
+    Boost { rounds: u64 = 100, rate: f64 = 0.1, depth: u64 = 3, leaf: u64 = 1 }
+}
+
+pub struct Training {
+    /// The column to predict. Text and flags are classes, numbers are amounts unless `is_class` is set.
+    pub target: str
+    pub learner: Learner
+    /// The columns to learn from. None listed means all but the target.
+    pub features: Vec<str> = []
+    pub scale: Scale = .Standard
+    pub is_class: bool = false
+}
+
+@derive(std.Json) priv enum Fitted {
+    Lines(Lines)
+    Near { count: u64, x: Matrix, y: Vec<f64> }
+    Trees(Vec<Tree>)
+    Boosted(Boosted)
+}
+
+/// A trained model together with the preparation it needs. Give it raw tables.
+@derive(std.Json) pub struct Model {
+    priv target: str
+    /// Empty when the target is an amount.
+    priv classes: Vec<str>
+    priv recipe: Recipe
+    priv fitted: Fitted
+}
+
+/// The classes in the order of `raw`. `True` counts as `true` and `1.50` as `1.5`.
+pub fn Model.classes(m: Model) -> Vec<str> { m.classes.clone() }
+pub fn Model.target(m: Model) -> str { m.target.clone() }
+
+/// What every learner needs before it starts.
+priv struct Start { classes: Vec<str>, recipe: Recipe, x: Matrix, goal: Goal }
+
+priv fn started(t: Table, o: Training) -> Start fails { Error } {
+    let known = t.drop_missing([o.target.clone()])?
+    if known.rows == 0 { fail .Empty }
+    let features = o.features.clone()
+    if features.is_empty() { for n in known.names() { if n != o.target { features.push(n.clone()) } } }
+    let seen = Set.new<str>()
+    for f in features { if f == o.target || !seen.insert(f.clone()) { fail .DuplicateColumn { name: f.clone() } } }
+    let is_class = o.is_class || !(known.data(o.target)? is .Numbers(_))
+    let classes: Vec<str> = []
+    let y: Vec<f64> = []
+    if is_class {
+        classes = plain_values(known.data(o.target)?)
+        if classes.len() < 2 { fail .OneClass }
+        y = [k.to_f64() for k in class_numbers(known, o.target, classes)?]
+    } else {
+        y = known.numbers(o.target)?
+        for r in 0..y.len() { if !fits(y[r]) { fail .NonFinite { row: r } } }
+    }
+    let recipe = Recipe.learn(known, features, o.scale)?
+    let x = recipe.apply(known)?
+    let goal = Goal { classes: classes.len(), y }
+    Start { classes, recipe, x, goal }
+}
+
+/// How a forest with these options grows.
+priv fn forest_growth(s: Start, trees: u64, depth: u64, leaf: u64, seed: u64) -> Growth fails { Error } {
+    if leaf == 0 { fail .BadOption { name: "leaf" } }
+    if trees == 0 { fail .BadOption { name: "trees" } }
+    // The usual choice: the square root of the features for classes, all of them for amounts.
+    let some = std.num.max(std.f64.floor(std.f64.sqrt(s.x.cols.to_f64())).to_u64(), 1)
+    Growth { depth, leaf, features: if s.classes.is_empty() { s.x.cols } else { some }, seed }
+}
+
+/// Rows whose target is missing are left out.
+pub fn train(t: Table, o: Training) -> Model fails { Error } {
+    let s = started(t, o)?
+    let fitted: Fitted = match o.learner {
+        .Line { alpha } => {
+            if !s.classes.is_empty() { fail .WrongTask }
+            .Lines(fit_ridge(s.x, s.goal.y, alpha)?)
+        }
+        .Logistic { alpha } => {
+            if s.classes.is_empty() { fail .WrongTask }
+            .Lines(fit_logistic(s.x, [v.to_u64() for v in s.goal.y], s.classes.len(), alpha)?)
+        }
+        .Neighbors { count } => {
+            if count == 0 || count > s.x.rows { fail .BadOption { name: "count" } }
+            .Near { count, x: s.x.clone(), y: s.goal.y.clone() }
+        }
+        .Tree { depth, leaf } => {
+            if leaf == 0 { fail .BadOption { name: "leaf" } }
+            .Trees([grow(s.x, sort_rows(s.x), s.goal, [i for i in 0..s.x.rows], Growth { depth, leaf, features: s.x.cols, seed: 0 })])
+        }
+        .Boost { rounds, rate, depth, leaf } => {
+            if rounds == 0 { fail .BadOption { name: "rounds" } }
+            if !(rate > 0.0 && rate <= 1.0) { fail .BadOption { name: "rate" } }
+            if leaf == 0 { fail .BadOption { name: "leaf" } }
+            .Boosted(fit_boosted(s.x, s.goal, rounds, rate, Growth { depth, leaf, features: s.x.cols, seed: 0 }))
+        }
+        .Forest { trees, depth, leaf, seed } => .Trees(grow_forest(s.x, s.goal, trees, forest_growth(s, trees, depth, leaf, seed)?))
+    }
+    Model { target: o.target.clone(), classes: s.classes.clone(), recipe: s.recipe.clone(), fitted }
+}
+
+/// The same model as `train` gives, but a forest grows on all cores. The caller provides the threads,
+/// for example with `provide { std.tasks.PoolTasks }`.
+pub fn train_wide(t: Table, o: Training) -> Model needs { std.tasks.Tasks } fails { Error } {
+    let .Forest { trees, depth, leaf, seed } = o.learner else { return train(t, o)? }
+    let s = started(t, o)?
+    let g = forest_growth(s, trees, depth, leaf, seed)?
+    Model { target: o.target.clone(), classes: s.classes.clone(), recipe: s.recipe.clone(), fitted: .Trees(grow_forest_wide(s.x, s.goal, trees, g)) }
+}
+
+/// The place of each row's class in `classes`.
+priv fn class_numbers(t: Table, name: str, classes: [str]) -> Vec<u64> fails { Error } {
+    let d = t.data(name)?
+    let out: Vec<u64> = []
+    for r in 0..d.len() {
+        let s = plain(d.at(r))
+        let at: Option<u64> = .None
+        for k in 0..classes.len() { if classes[k] == s { at = .Some(k) } }
+        let .Some(k) = at else { fail .BadCell { name: name.clone(), row: r } }
+        out.push(k)
+    }
+    out
+}
+
+/// One row of chances per row of the table, in the order of `classes`. Or one amount per row.
+pub fn Model.raw(m: Model, t: Table) -> Matrix fails { Error } {
+    let x = m.recipe.apply(t)?
+    let width = std.num.max(m.classes.len(), 1)
+    let data: Vec<f64> = []
+    for r in 0..x.rows {
+        let row = x.row(r)
+        let said: Vec<f64> = match m.fitted {
+            .Lines(l) => if m.classes.is_empty() { [lines_at(l, row, 0)] } else { line_chances(l, row) }
+            .Near { count, x: known, y } => near(known, y, m.classes.len(), count, row)
+            .Trees(trees) => trees_say(trees, row)
+            .Boosted(b) => if m.classes.is_empty() { boosted_at(b, row) } else { chances_of(boosted_at(b, row)) }
+        }
+        for v in said {
+            if !std.f64.is_finite(v) { fail .NonFinite { row: r } }
+            data.push(v)
+        }
+    }
+    Matrix { rows: x.rows, cols: width, data }
+}
+
+priv fn near(known: Matrix, y: [f64], classes: u64, count: u64, row: [f64]) -> Vec<f64> {
+    let gaps: Vec<(f64, u64)> = []
+    for r in 0..known.rows {
+        let other = known.row(r)
+        let total: f64 = 0.0
+        for i in 0..row.len() { total += (row[i] - other[i]) * (row[i] - other[i]) }
+        gaps.push((total, r))
+    }
+    // Among equally near rows the earlier one counts.
+    gaps.sort_unstable_by { a, b => if a.0 != b.0 { compare(a.0, b.0) } else if a.1 < b.1 { .Less } else { .Greater } }
+    let out: Vec<f64> = Vec.filled(std.num.max(classes, 1), 0.0)
+    for i in 0..count {
+        let v = y[gaps[i].1]
+        if classes == 0 { out[0] += v / count.to_f64() } else { out[v.to_u64()] += 1.0 / count.to_f64() }
+    }
+    out
+}
+
+/// The likeliest class of each row, or its amount.
+pub fn Model.predict(m: Model, t: Table) -> Data fails { Error } {
+    let said = m.raw(t)?
+    if m.classes.is_empty() { return .Numbers(said.data.clone()) }
+    let out: Vec<Option<str>> = []
+    for r in 0..said.rows {
+        let best: u64 = 0
+        for k in 1..said.cols { if said.at(r, k) > said.at(r, best) { best = k } }
+        out.push(.Some(m.classes[best].clone()))
+    }
+    .Texts(out)
+}
+
+/// The chance of one class for each row.
+pub fn Model.chances(m: Model, t: Table, class: str) -> Vec<f64> fails { Error } {
+    if m.classes.is_empty() { fail .WrongTask }
+    let k = place_of(m.classes, plain(.Text(class.clone())))?
+    let said = m.raw(t)?
+    [said.at(r, k) for r in 0..said.rows]
+}
+
+priv fn place_of(names: [str], name: str) -> u64 fails { Error } {
+    for i in 0..names.len() { if names[i] == name { return i } }
+    fail .NoClass { name: name.clone() }
+}
+
+/// How much each feature column pushed each row toward this class, row by row. Empty for `Neighbors`.
+///
+/// For lines and `Boost` it is in log-odds. For `Tree` and `Forest` it is how the chance changes
+/// at each question on the row's path, added up per column. Both add up to the answer exactly,
+/// but features that carry the same information share the credit in no fixed way.
+pub fn Model.effects(m: Model, t: Table, class: str) -> Vec<f64> fails { Error } {
+    if m.classes.is_empty() { fail .WrongTask }
+    pushes(m, t, place_of(m.classes, plain(.Text(class.clone())))?)?
+}
+
+/// The same for a model of amounts, in the unit of the target.
+pub fn Model.amount_effects(m: Model, t: Table) -> Vec<f64> fails { Error } {
+    if !m.classes.is_empty() { fail .WrongTask }
+    pushes(m, t, 0)?
+}
+
+priv fn pushes(m: Model, t: Table, k: u64) -> Vec<f64> fails { Error } {
+    let x = m.recipe.apply(t)?
+    let from = origins(m.recipe)
+    let width = m.recipe.rules.len()
+    let out: Vec<f64> = Vec.filled(x.rows * width, 0.0)
+    // Two classes share one output, which speaks for the second.
+    let (line, sign): (u64, f64) = if m.classes.len() > 2 { (k, 1.0) } else { (0, if m.classes.is_empty() || k == 1 { 1.0 } else { -1.0 }) }
+    match m.fitted {
+        .Near { .. } => return []
+        .Lines(l) => for r in 0..x.rows { for i in 0..x.cols { out[r * width + from[i]] += sign * l.weights.at(line, i) * x.at(r, i) } }
+        .Trees(trees) => for r in 0..x.rows {
+            for tree in trees { add_steps(tree, x.row(r), k, 1.0 / trees.len().to_f64(), from, r * width, mut out) }
+        }
+        .Boosted(b) => for r in 0..x.rows {
+            for i in 0..b.trees.len() { if i % b.base.len() == line { add_steps(b.trees[i], x.row(r), 0, sign * b.rate, from, r * width, mut out) } }
+        }
+    }
+    out
+}
+
+/// Credits every question on this row's path with the change it made to value `k`.
+priv fn add_steps(t: Tree, x: [f64], k: u64, part: f64, from: [u64], start: u64, mut out: [f64]) {
+    let p = path(t, x)
+    for i in 1..p.len() {
+        out[start + from[t.nodes[p[i - 1]].feature]] += part * (t.nodes[p[i]].value[k] - t.nodes[p[i - 1]].value[k])
+    }
+}
+
+const FORMAT: u64 = 1
+@derive(std.Json) priv struct Saved { redcell: u64, model: Model }
+
+/// The whole model as JSON. It holds only numbers and names, so opening one runs no code.
+/// `Neighbors` models hold their training rows. Do not share one if those are private.
+pub fn Model.save(m: Model) -> str { std.json.encode(Saved { redcell: FORMAT, model: m.clone() }) }
+
+/// Refuses a file that `save` could not have written. Whatever it accepts can answer without a trap or an
+/// endless loop, though numbers made up by hand can still add up to a `NonFinite` error.
+pub fn open_model(text: str) -> Model fails { Error } {
+    let saved = std.json.decode<Saved>(text) catch { _ => fail .BadModel }
+    let m = saved.model.clone()
+    if saved.redcell != FORMAT || !is_sound(m) { fail .BadModel }
+    m
+}
+
+pub fn write_model(m: Model, path: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(path, m.save())? }
+
+pub fn read_model(path: str) -> Model needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let text = std.bytes.to_str(bytes) catch { _ => fail Error.BadModel }
+    open_model(text)?
+}
+
+priv fn is_sound(m: Model) -> bool {
+    if m.classes.len() == 1 || m.recipe.rules.is_empty() { return false }
+    if !are_unique(m.classes) || !are_unique([r.name.clone() for r in m.recipe.rules]) { return false }
+    // A name that `plain` would change could never be found again.
+    for c in m.classes { if plain(.Text(c.clone())) != c { return false } }
+    for r in m.recipe.rules {
+        for v in r.values { if plain(.Text(v.clone())) != v { return false } }
+        if !are_unique(r.values) || (!r.is_number && r.values.is_empty()) { return false }
+        if !std.f64.is_finite(r.fill) || !std.f64.is_finite(r.shift) || !std.f64.is_finite(r.scale) || r.scale == 0.0 { return false }
+        if r.is_number && !r.values.is_empty() { return false }
+    }
+    let width = m.recipe.width()
+    let answers = std.num.max(m.classes.len(), 1)
+    match m.fitted {
+        .Lines(l) => {
+            let outputs: u64 = if m.classes.len() <= 2 { 1 } else { m.classes.len() }
+            is_whole(l.weights) && l.weights.rows == outputs && l.weights.cols == width && l.shifts.len() == outputs && are_finite(l.shifts)
+        }
+        .Near { count, x, y } => {
+            if !is_whole(x) || x.cols != width || y.len() != x.rows || count == 0 || count > x.rows || !are_finite(y) { return false }
+            if !m.classes.is_empty() { for v in y { if v < 0.0 || v.to_u64() >= m.classes.len() || v != std.f64.floor(v) { return false } } }
+            true
+        }
+        .Trees(trees) => !trees.is_empty() && are_sound(trees, width, answers, !m.classes.is_empty())
+        .Boosted(b) => {
+            let outputs: u64 = if m.classes.len() <= 2 { 1 } else { m.classes.len() }
+            b.base.len() == outputs && are_finite(b.base) && b.rate > 0.0 && b.rate <= 1.0 && b.trees.len() % outputs == 0 && are_sound(b.trees, width, 1, false)
+        }
+    }
+}
+
+priv fn are_sound(trees: [Tree], width: u64, answers: u64, are_shares: bool) -> bool {
+    for t in trees {
+        if t.nodes.is_empty() { return false }
+        for i in 0..t.nodes.len() {
+            let n = t.nodes[i]
+            if n.value.len() != answers || !are_finite(n.value) || !std.f64.is_finite(n.cut) { return false }
+            if are_shares {
+                let total: f64 = 0.0
+                for v in n.value {
+                    if v < 0.0 || v > 1.0 { return false }
+                    total += v
+                }
+                if std.f64.abs(total - 1.0) > 1e-9 { return false }
+            }
+            if n.left == 0 { continue }
+            // Children come after their parent, so no path can go round in circles.
+            if n.feature >= width || n.left <= i || n.right <= i || n.left >= t.nodes.len() || n.right >= t.nodes.len() { return false }
+        }
+    }
+    true
+}
+
+priv fn are_unique(names: [str]) -> bool {
+    let seen = Set.new<str>()
+    for n in names { if !seen.insert(n.clone()) { return false } }
+    true
+}
+
+priv fn is_whole(m: Matrix) -> bool {
+    // Division, as a product of two large numbers could overflow.
+    let fits = if m.cols == 0 { m.data.is_empty() } else { m.data.len() / m.cols == m.rows && m.data.len() % m.cols == 0 }
+    fits && are_finite(m.data)
+}
+
+priv fn are_finite(v: [f64]) -> bool {
+    for x in v { if !std.f64.is_finite(x) { return false } }
+    true
+}

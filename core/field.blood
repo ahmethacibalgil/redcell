@@ -1,0 +1,28 @@
+/// Where each case sits in the cell field.
+namespace redcell
+
+/// Scores nearer to 0 or 1 than this share the edge.
+const EDGE: f64 = 0.0005
+const LANES: u64 = 90
+
+/// The place of a score from left (0) to right (1). Log-odds spread out the scores that crowd near 0 and 1.
+priv fn place(score: f64) -> f64 {
+    let p = std.f64.clamp(score, EDGE, 1.0 - EDGE)
+    let reach = std.f64.ln((1.0 - EDGE) / EDGE)
+    (std.f64.ln(p / (1.0 - p)) / reach + 1.0) / 2.0
+}
+
+/// How far each case moves from the middle of its band, in cells: 0, 1, -1, 2, -2 and so on.
+/// Cases of one band that would cover each other are stacked in the order given.
+priv fn offsets(truth: [bool], scores: [f64]) -> Vec<i64> {
+    let taken: Vec<i64> = Vec.filled(2 * (LANES + 1), 0)
+    let out: Vec<i64> = []
+    for i in 0..scores.len() {
+        let lane = std.f64.floor(place(scores[i]) * LANES.to_f64()).to_u64()
+        let slot = lane * 2 + (if truth[i] { 1u64 } else { 0u64 })
+        let n = taken[slot]
+        out.push(if n % 2 == 1 { (n + 1) / 2 } else { -(n / 2) })
+        taken[slot] = n + 1
+    }
+    out
+}

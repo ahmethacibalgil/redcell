@@ -1,0 +1,68 @@
+namespace redcell
+
+priv fn exam(title: str) -> Exam {
+    Exam {
+        title: title.clone()
+        positive: "ill"
+        negative: "well"
+        truth: [false, false, true, true]
+        scores: [0.1, 0.4, 0.35, 0.8]
+        features: ["age"]
+        values: [30.0, 40.0, 50.0, 60.0]
+        effects: [-1.0, -0.5, 0.5, 1.0]
+    }
+}
+
+test "text in the data cannot break out of the page" {
+    let page = exam("</script><script>alert(1)</script>").html()?
+    assert !page.contains("<script>alert(1)")
+    assert page.contains("&lt;/script>")
+}
+
+test "the page holds the numbers and loads nothing" {
+    let page = exam("Demo").html()?
+    assert page.contains("\"area\":0.75")
+    assert !page.contains("@DATA@") && !page.contains("@TITLE@")
+    assert !page.contains("https://") && !page.contains("src=")
+}
+
+test "a table of the wrong size is refused" {
+    let e = exam("Demo")
+    e.values.push(1.0)
+    assert (try e.html()) == .Err(Error.Shape { expected: 4, actual: 5 })
+}
+
+test "a value that is not a number is refused" {
+    let e = exam("Demo")
+    e.effects[2] = std.f64.NAN
+    assert (try e.html()) == .Err(Error.NonFinite { row: 2 })
+}
+
+test "places run from left to right around one half" {
+    assert place(0.0) == 0.0
+    assert std.f64.abs(place(0.5) - 0.5) < 1e-12
+    assert std.f64.abs(place(1.0) - 1.0) < 1e-12
+    assert place(0.2) < place(0.3)
+}
+
+test "cases of one band do not share a spot" {
+    assert offsets([true, true, true, false], [0.5, 0.5, 0.5, 0.5]) == [0, 1, -1, 0]
+}
+
+test "a report on amounts holds the numbers and stays closed" {
+    let t = parse_csv(std.bytes.of_str("size,town,price\n1,A,10\n2,</script>,21\n3,A,29\n4,B,43\n5,B,\n"), CsvReader {})?
+    let e = train(t, Training { target: "price", learner: .Line {} })?.amount_exam(t, "@DATA@ <b>")?
+    assert e.truth == [10.0, 21.0, 29.0, 43.0]
+    let page = e.html()?
+    assert !page.contains("</script>\"") && page.contains("<title>&#64;DATA&#64; &lt;b></title>")
+    for gap in ["@LOOK@", "@PARTS@", "@TITLE@"] { assert !page.contains(gap) }
+    assert !page.contains("https://") && !page.contains("src=")
+    e.answers[1] = std.f64.NAN
+    assert (try e.html()).err() is .Some(.NonFinite { row: 1 })
+}
+
+test "each task has its own report" {
+    let t = parse_csv(std.bytes.of_str("size,sold\n1,no\n2,yes\n"), CsvReader {})?
+    assert (try train(t, Training { target: "sold", learner: .Tree {} })?.amount_exam(t, "x")).err() is .Some(.WrongTask)
+    assert (try train(t, Training { target: "size", learner: .Tree {} })?.exam(t, "1", "x")).err() is .Some(.WrongTask)
+}

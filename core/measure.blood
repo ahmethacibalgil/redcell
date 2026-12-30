@@ -1,0 +1,135 @@
+/// How good the answers are.
+namespace redcell
+
+/// How often each true class got each answer.
+pub struct Confusion {
+    pub classes: Vec<str>
+    /// One row per true class, one column per answer.
+    pub counts: Vec<u64>
+}
+
+pub fn Confusion.at(c: Confusion, truth: u64, answer: u64) -> u64 { c.counts[truth * c.classes.len() + answer] }
+
+/// Compares two columns of classes. Rows with a missing true class are left out.
+pub fn confusion(truth: Data, answers: Data) -> Confusion fails { Error } {
+    if truth.len() != answers.len() { fail .Shape { expected: truth.len(), actual: answers.len() } }
+    let classes: Vec<str> = []
+    let seen = Set.new<str>()
+    for r in 0..truth.len() {
+        if truth.is_missing(r) { continue }
+        for s in [plain(truth.at(r)), plain(answers.at(r))] { if seen.insert(s.clone()) { classes.push(s.clone()) } }
+    }
+    if classes.is_empty() { fail .Empty }
+    classes.sort_by { a, b => std.text.cmp(a, b) }
+    let index = Map.new<str, u64>()
+    for i in 0..classes.len() { index.insert(classes[i].clone(), i) }
+    let counts: Vec<u64> = Vec.filled(classes.len() * classes.len(), 0)
+    for r in 0..truth.len() {
+        if truth.is_missing(r) { continue }
+        let (a, b) = (index.lookup(plain(truth.at(r))) ?? 0, index.lookup(plain(answers.at(r))) ?? 0)
+        counts[a * classes.len() + b] += 1
+    }
+    Confusion { classes, counts }
+}
+
+/// The share of right answers.
+pub fn Confusion.accuracy(c: Confusion) -> f64 {
+    let (right, all) = (0u64, 0u64)
+    for i in 0..c.classes.len() { right += c.at(i, i) }
+    for n in c.counts { all += n }
+    share(right, all)
+}
+
+/// Precision, recall and F1 of every class, and how many rows it has. A share of nothing is 0.
+pub fn Confusion.scores(c: Confusion) -> Table fails { Error } {
+    let names: Vec<Option<str>> = []
+    let precision: Vec<f64> = []
+    let recall: Vec<f64> = []
+    let f1: Vec<f64> = []
+    let rows: Vec<f64> = []
+    for i in 0..c.classes.len() {
+        let (truly, said) = (0u64, 0u64)
+        for j in 0..c.classes.len() {
+            truly += c.at(i, j)
+            said += c.at(j, i)
+        }
+        names.push(.Some(c.classes[i].clone()))
+        precision.push(share(c.at(i, i), said))
+        recall.push(share(c.at(i, i), truly))
+        f1.push(share(2 * c.at(i, i), truly + said))
+        rows.push(truly.to_f64())
+    }
+    let out = Table.new()
+    out.put("class", .Texts(names))?
+    out.put("precision", .Numbers(precision))?
+    out.put("recall", .Numbers(recall))?
+    out.put("f1", .Numbers(f1))?
+    out.put("rows", .Numbers(rows))?
+    out
+}
+
+/// The confusion matrix as a table: true classes down, answers across.
+pub fn Confusion.table(c: Confusion) -> Table fails { Error } {
+    let names: Vec<Option<str>> = []
+    for n in c.classes { names.push(.Some(n.clone())) }
+    let out = Table.new()
+    out.put("truth \\ answer", .Texts(names))?
+    for j in 0..c.classes.len() { out.put("-> ${c.classes[j]}", .Numbers([c.at(i, j).to_f64() for i in 0..c.classes.len()]))? }
+    out
+}
+
+/// How far amounts are off.
+@derive(Copy, Eq, Show) pub struct Errors {
+    /// The mean distance.
+    pub mean: f64
+    /// The root of the mean squared distance, which weighs large misses more.
+    pub root: f64
+    /// The share of the variance that the answers explain: 1 is perfect, 0 no better than the mean.
+    pub explained: f64
+}
+
+/// Rows without a true amount are left out. A missing answer is refused, as it is no good answer.
+pub fn errors(truth: [f64], answers: [f64]) -> Errors fails { Error } {
+    if truth.len() != answers.len() { fail .Shape { expected: truth.len(), actual: answers.len() } }
+    for r in 0..truth.len() {
+        if std.f64.is_nan(truth[r]) { continue }
+        if !std.f64.is_finite(truth[r]) || !std.f64.is_finite(answers[r]) { fail .NonFinite { row: r } }
+    }
+    let (t, a) = both(truth, answers)
+    if t.is_empty() { fail .Empty }
+    let (far, square): (f64, f64) = (0.0, 0.0)
+    for i in 0..t.len() {
+        far += std.f64.abs(t[i] - a[i])
+        square += (t[i] - a[i]) * (t[i] - a[i])
+    }
+    let n = t.len().to_f64()
+    let spread = moment(t, 2)
+    Errors { mean: far / n, root: std.f64.sqrt(square / n), explained: if spread == 0.0 { if square == 0.0 { 1.0 } else { 0.0 } } else { 1.0 - square / spread } }
+}
+
+/// One score for the model on this table: accuracy for classes, explained variance for amounts.
+pub fn Model.score(m: Model, t: Table) -> f64 fails { Error } {
+    let known = t.drop_missing([m.target.clone()])?
+    if m.classes.is_empty() { return errors(known.numbers(m.target)?, m.raw(known)?.data)?.explained }
+    confusion(known.data(m.target)?, m.predict(known)?)?.accuracy()
+}
+
+/// Trains `folds` times, each time testing on a different part of the rows. Gives one score per part.
+/// Every part gets about the same share of each class.
+pub fn cross_check(t: Table, o: Training, folds: u64, seed: u64) -> Vec<f64> fails { Error } {
+    if folds < 2 || folds > t.rows { fail .BadOption { name: "folds" } }
+    let d = t.data(o.target)?
+    let is_class = o.is_class || !(d is .Numbers(_))
+    let groups: Vec<Vec<u64>> = if is_class { grouped(t, [column_at(t, o.target)?]) } else { [[i for i in 0..t.rows]] }
+    let order: Vec<u64> = []
+    let state = seed
+    for g in groups { for i in shuffled(g.len(), next(mut state)) { order.push(g[i]) } }
+    let out: Vec<f64> = []
+    for f in 0..folds {
+        let learn: Vec<u64> = []
+        let test_rows: Vec<u64> = []
+        for i in 0..order.len() { if i % folds == f { test_rows.push(order[i]) } else { learn.push(order[i]) } }
+        out.push(train(t.take(learn)?, o)?.score(t.take(test_rows)?)?)
+    }
+    out
+}

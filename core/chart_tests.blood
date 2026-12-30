@@ -1,0 +1,104 @@
+namespace redcell
+
+priv fn sample_table() -> Table fails { Error } {
+    parse_csv(std.bytes.of_str("day,a,b,kind\n1,5,2,<b>x</b>\n2,,3,y\n3,9,-4,y\n4,7,1,\n"), CsvReader {})?
+}
+
+priv fn count_of(text: str, part: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.split(part) { n += 1 }
+    n - 1
+}
+
+test "an axis holds all numbers with a few round steps" (seed: u64, mut tape: std.Tape) {
+    let a = (tape.pick(2000001).to_f64() - 1000000.0) / 997.0
+    let b = a + tape.pick(1000000).to_f64() / 1013.0
+    let x = axis(a, b, 0.0, 100.0)
+    assert x.low <= a && x.high >= b
+    let t = ticks(x)
+    assert t.len() >= 2 && t.len() <= 8
+    assert spot(x, a) >= -1e-9 && spot(x, b) <= 100.0 + 1e-9
+}
+
+test "no number is lost between bars" (seed: u64, mut tape: std.Tape) {
+    let v = sorted([tape.pick(1000).to_f64() / 7.0 for _ in 0..1 + tape.pick(200)])
+    let total: u64 = 0
+    for h in bar_heights(v, bar_count(v)) { total += h }
+    assert total == v.len()
+}
+
+test "bars agree with counting by hand" {
+    assert bar_heights([0.0, 1.0, 1.0, 2.0, 4.0], 4) == [1, 2, 1, 1]
+    assert bar_heights([3.0, 3.0], 1) == [2]
+}
+
+test "names cannot become markup" {
+    let t = sample_table()?
+    for c in [t.scatter("day", "b", "kind")?, t.bars("kind", "b")?, t.boxes("b", "kind")?] {
+        assert !c.svg().contains("<b>")
+        assert c.svg().contains("&lt;b&gt;")
+    }
+    assert !t.profile("<script>")?.contains("<h1><script>")
+}
+
+test "every kind of chart draws finite numbers" {
+    let t = sample_table()?
+    for c in [t.histogram("a")?, t.scatter("day", "a", "")?, t.lines("day", ["a", "b"])?, t.bars("kind", "b")?, t.boxes("a", "kind")?, t.heat(.Straight)?] {
+        let s = c.svg()
+        assert !s.contains("NaN") && !s.contains("nan\"") && !s.contains("inf\"")
+        assert s.starts_with("<svg") && s.ends_with("</svg>")
+    }
+}
+
+test "a missing number leaves its row out and breaks its line" {
+    let t = sample_table()?
+    assert count_of(t.scatter("day", "a", "")?.svg(), "class=\"dot\"") == 3
+    let trace = t.lines("day", ["a"])?.svg()
+    assert count_of(trace, "M") == 2
+}
+
+test "one value alone can be drawn" {
+    let t = parse_csv(std.bytes.of_str("a,b\n5,5\n"), CsvReader {})?
+    for c in [t.histogram("a")?, t.scatter("a", "b", "")?, t.lines("a", ["b"])?, t.heat(.Straight)?] { assert !c.svg().contains("NaN") }
+}
+
+test "nothing to draw is refused" {
+    let t = parse_csv(std.bytes.of_str("a,b\n,1\n"), CsvReader {})?
+    assert (try t.histogram("a")).err() is .Some(.Empty)
+    assert (try t.scatter("a", "b", "")).err() is .Some(.Empty)
+    assert (try t.lines("b", ["a"])).err() is .Some(.Empty)
+}
+
+test "the profile names what looks wrong" {
+    let t = parse_csv(std.bytes.of_str("a,b,c,d\n1,2,k,\n2,4,k,\n2,4,k,\n5,10,k,\n"), CsvReader {})?
+    let w = t.warnings()?
+    assert w.contains("1 rows repeat an earlier row.")
+    assert w.contains("d is empty.")
+    assert w.contains("c has the same value everywhere, so it teaches nothing.")
+    assert w.contains("a and b say almost the same (correlation 1).")
+}
+
+test "a page needs nothing from the network" {
+    let html = sample_table()?.profile("Demo")?
+    assert !html.contains("https://") && !html.contains("src=")
+}
+
+test "an exam shows texts and missing cells" {
+    let t = parse_csv(std.bytes.of_str("size,city,sold\n1,A,no\n2,,no\n8,A,yes\n9,B,yes\n"), CsvReader {})?
+    let e = train(t, Training { target: "sold", learner: .Logistic {} })?.exam(t, "yes", "Demo")?
+    assert e.negative == "no"
+    assert e.shown == ["1", "A", "2", "", "8", "A", "9", "B"]
+    assert e.html()?.contains("\"shown\"")
+}
+
+test "a snug axis ends where the numbers end" {
+    let x = snug(1.0, 12.0, 0.0, 100.0)
+    assert ticks(x) == [5.0, 10.0]
+    assert spot(x, 1.0) == 0.0 && spot(x, 12.0) == 100.0
+}
+
+test "values that differ only in spaces are noticed" {
+    let t = parse_csv(std.bytes.of_str("a,n\nOba,1\n Oba  ,5\nKestel,2\n"), CsvReader {})?
+    assert t.warnings()?.len() == 1
+    assert t.tidy("a")?.warnings()?.is_empty()
+}

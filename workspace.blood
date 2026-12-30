@@ -1,0 +1,6 @@
+/// `redcell`: data science in Blood, from a CSV file to a trained and saved model.
+Workspace {
+    toolchain: "0.0.26"
+    // `examples/decisions` is a project of its own, as it fetches both of its packages.
+    members: ["core", "examples/bench", "examples/demo"]
+}

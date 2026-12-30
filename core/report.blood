@@ -1,0 +1,167 @@
+/// HTML files that let you question a model.
+namespace redcell
+
+/// The cases a classifier was tested on, and what it said.
+pub struct Exam {
+    pub title: str
+    /// What a flagged case is called, such as "malignant".
+    pub positive: str
+    pub negative: str
+    pub truth: Vec<bool>
+    /// The predicted chance that each case is positive.
+    pub scores: Vec<f64>
+    pub features: Vec<str> = []
+    /// One row per case, one column per feature.
+    pub values: Vec<f64> = []
+    /// What to show in place of `values`, for features that are not numbers. Same layout. May be empty.
+    pub shown: Vec<str> = []
+    /// How much each feature pushed each score, up or down. Same layout as `values`. May be empty.
+    pub effects: Vec<f64> = []
+}
+
+@derive(std.Json) priv struct Sheet {
+    title: str
+    positive: str
+    negative: str
+    area: f64
+    points: Vec<Point>
+    truth: Vec<bool>
+    scores: Vec<f64>
+    places: Vec<f64>
+    offsets: Vec<i64>
+    features: Vec<str>
+    values: Vec<f64>
+    shown: Vec<str>
+    effects: Vec<f64>
+}
+
+priv fn check_table(rows: u64, cols: u64, table: [f64]) fails { Error } {
+    if table.len() != rows * cols { fail .Shape { expected: rows * cols, actual: table.len() } }
+    for i in 0..table.len() {
+        if !std.f64.is_finite(table[i]) { fail .NonFinite { row: i / cols } }
+    }
+}
+
+/// The report as one HTML page. It loads nothing from the network.
+pub fn Exam.html(e: Exam) -> str fails { Error } {
+    let points = curve(e.truth, e.scores)?
+    let (rows, cols) = (e.truth.len(), e.features.len())
+    if e.shown.is_empty() { check_table(rows, cols, e.values)? }
+    else if e.shown.len() != rows * cols { fail .Shape { expected: rows * cols, actual: e.shown.len() } }
+    if !e.effects.is_empty() { check_table(rows, cols, e.effects)? }
+    let sheet = Sheet {
+        title: e.title.clone()
+        positive: e.positive.clone()
+        negative: e.negative.clone()
+        area: area(points)
+        points
+        truth: e.truth.clone()
+        scores: e.scores.clone()
+        places: [place(s) for s in e.scores]
+        offsets: offsets(e.truth, e.scores)
+        features: e.features.clone()
+        values: e.values.clone()
+        shown: e.shown.clone()
+        effects: e.effects.clone()
+    }
+    filled(PAGE, e.title, std.json.encode(sheet))
+}
+
+/// Questions the model about rows whose true class is known. `class` is the answer to look for.
+pub fn Model.exam(m: Model, t: Table, class: str, title: str) -> Exam fails { Error } {
+    let known = t.drop_missing([m.target.clone()])?
+    let truth_cells = known.data(m.target)?
+    let features = [r.name.clone() for r in m.recipe.rules]
+    let wanted = plain(.Text(class.clone()))
+    let negative = "not $class"
+    // Rows of a class the model never saw are only known to be something else.
+    let are_known = true
+    for r in 0..known.rows() { if !m.classes.contains(plain(truth_cells.at(r))) { are_known = false } }
+    if m.classes.len() == 2 && are_known { for c in m.classes { if c != wanted { negative = c.clone() } } }
+    Exam {
+        title: title.clone()
+        positive: class.clone()
+        negative
+        truth: [plain(truth_cells.at(r)) == wanted for r in 0..known.rows()]
+        scores: m.chances(known, class)?
+        features
+        shown: shown_cells(known, features)?
+        effects: m.effects(known, class)?
+    }
+}
+
+/// The cases a model of amounts was tested on, and what it said.
+pub struct AmountExam {
+    pub title: str
+    /// What the amounts are, such as "price".
+    pub target: str
+    pub truth: Vec<f64>
+    pub answers: Vec<f64>
+    pub features: Vec<str> = []
+    /// One row per case, one column per feature, as they are to be shown. Empty texts are missing values.
+    pub shown: Vec<str> = []
+    /// How much each feature pushed each answer, up or down. Same layout. May be empty.
+    pub effects: Vec<f64> = []
+}
+
+@derive(std.Json) priv struct AmountSheet {
+    title: str
+    target: str
+    truth: Vec<f64>
+    answers: Vec<f64>
+    ticks: Vec<f64>
+    mean: f64
+    root: f64
+    explained: f64
+    features: Vec<str>
+    shown: Vec<str>
+    effects: Vec<f64>
+}
+
+/// The report as one HTML page. It loads nothing from the network.
+pub fn AmountExam.html(e: AmountExam) -> str fails { Error } {
+    let (rows, cols) = (e.truth.len(), e.features.len())
+    for r in 0..rows { if !fits(e.truth[r]) { fail .NonFinite { row: r } } }
+    let off = errors(e.truth, e.answers)?
+    if !std.f64.is_finite(off.root) { fail .BadOption { name: "truth" } }
+    if e.shown.len() != rows * cols { fail .Shape { expected: rows * cols, actual: e.shown.len() } }
+    if !e.effects.is_empty() { check_table(rows, cols, e.effects)? }
+    let all = e.truth.clone()
+    for a in e.answers { all.push(a) }
+    let s = sorted(all)
+    filled(AMOUNT_PAGE, e.title, std.json.encode(AmountSheet {
+        title: e.title.clone()
+        target: e.target.clone()
+        truth: e.truth.clone()
+        answers: e.answers.clone()
+        ticks: ticks(axis(s[0], s[s.len() - 1], 0.0, 1.0))
+        mean: off.mean
+        root: off.root
+        explained: off.explained
+        features: e.features.clone()
+        shown: e.shown.clone()
+        effects: e.effects.clone()
+    }))
+}
+
+/// Questions a model of amounts about rows whose true amount is known.
+pub fn Model.amount_exam(m: Model, t: Table, title: str) -> AmountExam fails { Error } {
+    if !m.classes.is_empty() { fail .WrongTask }
+    let known = t.drop_missing([m.target.clone()])?
+    let features = [r.name.clone() for r in m.recipe.rules]
+    AmountExam {
+        title: title.clone()
+        target: m.target.clone()
+        truth: known.numbers(m.target)?
+        answers: m.raw(known)?.data
+        features
+        shown: shown_cells(known, features)?
+        effects: m.amount_effects(known)?
+    }
+}
+
+priv fn shown_cells(t: Table, features: [str]) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for r in 0..t.rows { for f in features { out.push(short(t.cell(f, r)?)) } }
+    out
+}

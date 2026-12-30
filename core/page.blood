@@ -1,0 +1,349 @@
+/// The pages around the data. `filled` puts in what stands between `@`.
+namespace redcell
+
+priv const PAGE: str = r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@TITLE@</title>
+<style>
+@LOOK@</style>
+</head>
+<body>
+<main>
+<h1 id="title"></h1>
+<p id="lead"></p>
+<svg id="field" class="field" viewBox="0 0 1080 440" role="group" aria-label="Every tested case, by score"></svg>
+<div class="controls">
+<label>Threshold <input id="cut" type="range" min="0" step="1"></label>
+<label>Cost of a false alarm <input id="alarm" type="number" min="0" step="1" value="1"></label>
+<label>Cost of a miss <input id="miss" type="number" min="0" step="1" value="10"></label>
+<button id="best" type="button">Go to the cheapest threshold</button>
+</div>
+<div class="below">
+<section>
+<h2>ROC curve</h2>
+<svg id="roc" viewBox="0 0 340 320" role="img" aria-label="ROC curve with the current threshold"></svg>
+<dl id="stats"></dl>
+</section>
+<section aria-live="polite">
+<h2 id="who"></h2>
+<p id="said"></p>
+<table id="why"></table>
+<h2 style="margin-top:24px">Mistakes at this threshold</h2>
+<div id="mistakes"></div>
+</section>
+</div>
+</main>
+<script type="application/json" id="data">@DATA@</script>
+<script>
+const d = JSON.parse(document.getElementById('data').textContent)
+@PARTS@const X0 = 40, W = 1000, MID = [310, 120], HALF = 88
+const x = place => X0 + place * W
+const n = d.truth.length
+$('title').textContent = d.title
+$('lead').textContent = `Each dot is one of ${n} tested cases. Drag the line: everything to its right is flagged as ${d.positive}.`
+
+const field = $('field')
+const wash = node('rect', { y: 24, height: 382, fill: 'var(--wash)' }, field)
+node('line', { x1: X0, x2: X0 + W, y1: 215, y2: 215, stroke: 'var(--line)' }, field)
+node('text', { x: X0, y: 16 }, field, `Truly ${d.positive}`)
+node('text', { x: X0, y: 400 }, field, `Truly ${d.negative}`)
+const EDGE = 0.0005, reach = Math.log((1 - EDGE) / EDGE)
+const place = p => (Math.log(p / (1 - p)) / reach + 1) / 2
+for (const p of [0.001, 0.01, 0.1, 0.5, 0.9, 0.99, 0.999]) {
+  node('text', { x: x(place(p)), y: 430, 'text-anchor': 'middle' }, field, Number((100 * p).toFixed(1)) + '%')
+}
+const deepest = [1, 1]
+d.offsets.forEach((o, i) => { const b = +d.truth[i]; deepest[b] = Math.max(deepest[b], Math.abs(o)) })
+const cells = d.scores.map((s, i) => {
+  const b = +d.truth[i]
+  const cy = MID[b] + d.offsets[i] * Math.min(11, HALF / deepest[b])
+  const c = node('circle', { cx: x(d.places[i]), cy, r: 4.6 }, field)
+  c.addEventListener('click', () => pick(i))
+  return c
+})
+const line = node('line', { y1: 24, y2: 406, stroke: 'var(--ink)', 'stroke-width': 2 }, field)
+const counts = {}
+for (const [key, y] of [['misses', 50], ['hits', 50], ['clears', 370], ['false_alarms', 370]]) {
+  counts[key] = [node('text', { y, class: 'count' }, field), node('text', { y: y + 16 }, field, key.replace('_', ' '))]
+}
+
+const roc = $('roc'), rx = p => 36 + 290 * p, ry = p => 290 - 270 * p
+const rate = p => [p.false_alarms / (p.false_alarms + p.clears), p.hits / (p.hits + p.misses)]
+node('path', { d: `M${rx(0)} ${ry(0)}L${rx(1)} ${ry(1)}`, stroke: 'var(--line)', 'stroke-dasharray': '4 4' }, roc)
+node('path', { d: `M${rx(0)} ${ry(1)}V${ry(0)}H${rx(1)}`, stroke: 'var(--line)', fill: 'none' }, roc)
+node('path', { d: 'M' + d.points.map(p => { const [a, b] = rate(p); return rx(a) + ' ' + ry(b) }).join('L'), stroke: 'var(--pos)', 'stroke-width': 2, fill: 'none' }, roc)
+node('text', { x: rx(0), y: 312 }, roc, 'False alarm rate')
+node('text', { x: rx(0) + 6, y: 14 }, roc, 'Recall')
+const spot = node('circle', { r: 6, fill: 'var(--ink)' }, roc)
+
+let at = 0, chosen = -1
+const cost = p => p.false_alarms * $('alarm').value + p.misses * $('miss').value
+const cutPlace = i => {
+  if (i === 0) return 1.02
+  const here = place(Math.min(1 - EDGE, Math.max(EDGE, d.points[i].threshold)))
+  // Between this score and the next lower one, so that every dot is on its own side.
+  const next = d.points[i + 1]
+  const below = next ? place(Math.min(1 - EDGE, Math.max(EDGE, next.threshold))) : -1
+  return Math.max(here - 0.008, (here + below) / 2)
+}
+function move(i) {
+  at = Math.max(0, Math.min(d.points.length - 1, i))
+  const p = d.points[at], cx = Math.max(X0 - 20, x(cutPlace(at)))
+  $('cut').value = d.points.length - 1 - at
+  $('cut').setAttribute('aria-valuetext', at ? pct(p.threshold) : 'nothing flagged')
+  line.setAttribute('x1', cx); line.setAttribute('x2', cx)
+  wash.setAttribute('x', cx); wash.setAttribute('width', Math.max(0, 1080 - cx))
+  const left = Math.max(X0 + 4, Math.min(cx - 12, 1060)), right = Math.min(cx + 12, 1068)
+  for (const key in counts) {
+    const flagged = key === 'hits' || key === 'false_alarms'
+    counts[key].forEach(t => {
+      t.setAttribute('x', flagged ? right : left)
+      const roomy = flagged ? cx < 960 : cx > 140
+      t.setAttribute('text-anchor', flagged ? 'start' : 'end')
+      t.style.display = roomy ? '' : 'none'
+    })
+    counts[key][0].textContent = p[key]
+  }
+  const list = $('mistakes'); list.textContent = ''
+  cells.forEach((c, k) => {
+    const wrong = (d.scores[k] >= p.threshold) !== d.truth[k]
+    c.setAttribute('class', `cell ${d.truth[k] ? 'pos' : 'neg'} ${wrong ? 'wrong' : 'right'} ${k === chosen ? 'on' : ''}`)
+    if (wrong) {
+      const b = html('button', list, `#${k} ${d.truth[k] ? 'missed' : 'false alarm'}`)
+      b.type = 'button'
+      b.addEventListener('click', () => pick(k))
+    }
+  })
+  if (!list.childNodes.length) html('p', list, 'None.')
+  const [a, b] = rate(p)
+  spot.setAttribute('cx', rx(a)); spot.setAttribute('cy', ry(b))
+  const stats = $('stats'); stats.textContent = ''
+  const flagged = p.hits + p.false_alarms
+  for (const [k, v] of [['Threshold', at ? pct(p.threshold) : 'nothing flagged'], ['Recall', pct(b)], ['Precision', flagged ? pct(p.hits / flagged) : 'n/a'], ['Accuracy', pct((p.hits + p.clears) / n)], ['Area under the curve', d.area.toFixed(4)], ['Total cost', String(Number(cost(p).toPrecision(12)))]]) {
+    html('dt', stats, k); html('dd', stats, v)
+  }
+  if (chosen >= 0) say()
+}
+function say() {
+  const i = chosen, flagged = d.scores[i] >= d.points[at].threshold
+  $('who').textContent = `Case #${i}: truly ${d.truth[i] ? d.positive : d.negative}`
+  $('said').textContent = `The model gives ${pct(d.scores[i])} for ${d.positive}, so it is ${flagged ? '' : 'not '}flagged. ${flagged === d.truth[i] ? 'That is right.' : 'That is a mistake.'}`
+}
+function pick(i) {
+  chosen = i
+  move(at)
+  why(i, `Pushes toward ${d.negative} | ${d.positive}`)
+}
+function cheapest() {
+  let best = 0
+  d.points.forEach((p, i) => { if (cost(p) < cost(d.points[best])) best = i })
+  move(best)
+}
+function drag(e) {
+  const box = field.getBoundingClientRect(), to = ((e.clientX - box.left) / box.width * 1080 - X0) / W
+  let near = 0
+  d.points.forEach((_, i) => { if (Math.abs(cutPlace(i) - to) < Math.abs(cutPlace(near) - to)) near = i })
+  move(near)
+}
+field.addEventListener('pointerdown', e => {
+  if (e.target.classList.contains('cell')) return
+  field.setPointerCapture(e.pointerId)
+  drag(e)
+})
+field.addEventListener('pointermove', e => { if (field.hasPointerCapture(e.pointerId)) drag(e) })
+$('cut').max = d.points.length - 1
+$('cut').addEventListener('input', e => move(d.points.length - 1 - e.target.value))
+$('best').addEventListener('click', cheapest)
+for (const id of ['alarm', 'miss']) $(id).addEventListener('input', () => move(at))
+const half = d.points.findLastIndex(p => p.threshold >= 0.5)
+move(half)
+const firstWrong = d.truth.findIndex((t, i) => t !== (d.scores[i] >= d.points[at].threshold))
+pick(firstWrong < 0 ? 0 : firstWrong)
+</script>
+</body>
+</html>
+"##
+
+/// The same page for amounts.
+priv const AMOUNT_PAGE: str = r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@TITLE@</title>
+<style>
+@LOOK@</style>
+</head>
+<body>
+<main>
+<h1 id="title"></h1>
+<p id="lead"></p>
+<svg id="field" class="field" style="cursor:default;touch-action:auto" viewBox="0 0 1080 560" role="group" aria-label="Every tested case: the true amount across, the model's answer up"></svg>
+<div class="controls">
+<label>Close enough: off by at most <span><input id="slack" type="range" min="0" max="100" step="1"> <output id="off"></output></span></label>
+</div>
+<div class="below">
+<section>
+<h2>How far off</h2>
+<dl id="stats"></dl>
+</section>
+<section aria-live="polite">
+<h2 id="who"></h2>
+<p id="said"></p>
+<table id="why"></table>
+<h2 style="margin-top:24px">Largest misses</h2>
+<div id="mistakes"></div>
+</section>
+</div>
+</main>
+<script type="application/json" id="data">@DATA@</script>
+<script>
+const d = JSON.parse(document.getElementById('data').textContent)
+@PARTS@const n = d.truth.length, miss = d.truth.map((t, i) => d.answers[i] - t), far = miss.map(Math.abs)
+// As many decimals as it takes to tell numbers apart that differ by this much.
+const decimals = gap => Math.min(20, Math.max(0, Math.ceil(-Math.log10(gap))))
+const written = (v, gap) => Math.abs(v) >= 1e15 || gap < 1e-9 ? String(Number(v.toPrecision(12))) : new Intl.NumberFormat('en', { maximumFractionDigits: decimals(gap) }).format(v)
+const step = d.ticks[1] - d.ticks[0]
+const big = v => written(v, Math.min(step, d.mean || step) / 100)
+const tick = v => Math.abs(v) >= 1e7 && step >= Math.abs(v) / 1000 ? new Intl.NumberFormat('en', { notation: 'compact', maximumSignificantDigits: 5 }).format(v) : written(v, step / 10)
+$('title').textContent = d.title
+$('lead').textContent = `Each dot is one of ${n} tested cases. On the diagonal the model is right, above it the answer is too high, below it too low.`
+const longest = 7.5 * Math.max(...d.ticks.map(t => tick(t).length))
+const L = Math.max(90, 16 + longest), R = Math.min(1040, 1072 - longest / 2), T = 34, B = 510, [low, high] = [d.ticks[0], d.ticks[d.ticks.length - 1]]
+const x = v => L + (v - low) / (high - low) * (R - L), y = v => B - (v - low) / (high - low) * (B - T)
+const field = $('field')
+const clip = node('clipPath', { id: 'plot' }, field)
+node('rect', { x: L, y: T, width: R - L, height: B - T }, clip)
+const band = node('path', { fill: 'var(--neg)', 'fill-opacity': .12, 'clip-path': 'url(#plot)' }, field)
+const every = Math.ceil((longest + 12) / (x(d.ticks[1]) - x(d.ticks[0])))
+for (const [i, t] of d.ticks.entries()) {
+  node('line', { x1: L, x2: R, y1: y(t), y2: y(t), stroke: 'var(--line)' }, field)
+  node('text', { x: L - 8, y: y(t) + 4, 'text-anchor': 'end' }, field, tick(t))
+  if (i % every === 0) node('text', { x: x(t), y: B + 20, 'text-anchor': 'middle' }, field, tick(t))
+}
+node('path', { d: `M${x(low)} ${y(low)}L${x(high)} ${y(high)}`, stroke: 'var(--ink)', 'stroke-width': 1.5, 'stroke-dasharray': '6 4' }, field)
+node('text', { x: (L + R) / 2, y: B + 42, 'text-anchor': 'middle' }, field, `True ${d.target}`)
+node('text', { x: 12, y: 12 }, field, `The model's ${d.target}`)
+const cells = d.truth.map((t, i) => {
+  const c = node('circle', { cx: x(t), cy: y(d.answers[i]), r: 5 }, field)
+  c.addEventListener('click', () => pick(i))
+  return c
+})
+const order = far.map((_, i) => i).sort((a, b) => far[b] - far[a])
+let chosen = order[0], slack = 0
+function draw() {
+  $('off').textContent = big(slack)
+  band.setAttribute('d', `M${x(low)} ${y(low - slack)}L${x(high)} ${y(high - slack)}L${x(high)} ${y(high + slack)}L${x(low)} ${y(low + slack)}Z`)
+  let near = 0
+  cells.forEach((c, i) => {
+    const ok = far[i] <= slack; near += ok
+    c.setAttribute('class', `cell ${ok ? 'neg right' : 'pos'} ${i === chosen ? 'on' : ''}`)
+  })
+  const stats = $('stats'); stats.textContent = ''
+  for (const [k, v] of [['Close enough', `${near} of ${n} (${pct(near / n)})`], ['Off by, on average', big(d.mean)], ['Root of the mean squared miss', big(d.root)], ['Variance explained', pct(d.explained)]]) { html('dt', stats, k); html('dd', stats, v) }
+}
+function pick(i) {
+  chosen = i; draw()
+  $('who').textContent = `Case #${i}: truly ${big(d.truth[i])}`
+  $('said').textContent = `The model says ${big(d.answers[i])}, which is ${miss[i] === 0 ? 'exactly right' : `${big(far[i])} too ${miss[i] > 0 ? 'much' : 'little'}`}.`
+  why(i, 'Pushes down | up')
+}
+const missed = order.filter(i => far[i] > 0).slice(0, 20)
+if (!missed.length) html('p', $('mistakes'), 'None.')
+for (const i of missed) {
+  const b = html('button', $('mistakes'), `#${i} ${miss[i] > 0 ? '+' : '-'}${big(far[i])}`)
+  b.type = 'button'; b.addEventListener('click', () => pick(i))
+}
+const reach = far[order[0]] || 1
+$('slack').addEventListener('input', e => { slack = e.target.value === '100' ? reach : reach * e.target.value / 100; draw() })
+$('slack').value = Math.min(100, Math.round(100 * d.mean / reach)); slack = reach * $('slack').value / 100
+pick(chosen)
+</script>
+</body>
+</html>
+"##
+
+priv const REPORT_LOOK: str = r##":root { --bg: #f7f5f2; --ink: #231f20; --soft: #6d6466; --line: #d9d2cc; --pos: #c2183a; --neg: #257de0; --wash: #c2183a12; --panel: #ffffff }
+@media (prefers-color-scheme: dark) { :root { --bg: #171314; --ink: #f1eae6; --soft: #a99ea0; --line: #3b3234; --pos: #e0567f; --neg: #338ced; --wash: #e0567f1c; --panel: #201a1c } }
+* { box-sizing: border-box }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, sans-serif }
+main { max-width: 1120px; margin: 0 auto; padding: 32px 20px 64px }
+h1 { font-size: 26px; line-height: 1.2; margin: 0 0 4px; text-wrap: balance }
+h2 { font-size: 15px; margin: 0 0 8px }
+p { margin: 0; color: var(--soft) }
+.field { margin-top: 24px; touch-action: none; cursor: ew-resize; display: block; width: 100%; height: auto }
+svg text { fill: var(--soft); font: 12px system-ui, sans-serif }
+svg .count { fill: var(--ink); font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums }
+.cell { cursor: pointer; stroke: transparent; stroke-width: 6; paint-order: stroke }
+.cell.pos { fill: var(--pos) } .cell.neg { fill: var(--neg) }
+.cell.right { opacity: .38 }
+.cell.wrong { stroke: var(--ink); stroke-width: 2 }
+.cell.on { opacity: 1; stroke: var(--ink); stroke-width: 4 }
+.controls { display: flex; flex-wrap: wrap; gap: 12px 28px; align-items: end; margin: 16px 0 28px }
+label { display: grid; gap: 4px; color: var(--soft); font-size: 13px }
+input[type=range] { width: min(340px, 80vw); accent-color: var(--pos) }
+input[type=number] { width: 88px; font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px }
+button { font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; cursor: pointer }
+button:hover { border-color: var(--ink) }
+:focus-visible { outline: 2px solid var(--neg); outline-offset: 2px }
+.below { display: grid; grid-template-columns: 340px 1fr; gap: 36px; align-items: start }
+@media (max-width: 800px) { .below { grid-template-columns: 1fr } }
+dl { display: grid; grid-template-columns: 1fr auto; gap: 2px 16px; margin: 12px 0 0 }
+dt { color: var(--soft) } dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums }
+table { border-collapse: collapse; width: 100%; margin-top: 12px }
+td, th { padding: 4px 8px 4px 0; text-align: left; border-bottom: 1px solid var(--line); font-weight: 400 }
+th { color: var(--soft) } td.n { text-align: right; font-variant-numeric: tabular-nums }
+.push { width: 45% }
+#mistakes { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 16px }
+#mistakes button { padding: 2px 8px; font-variant-numeric: tabular-nums }
+"##
+
+/// What both pages need: small helpers, and the table that says what pushed the model.
+priv const REPORT_PARTS: str = r##"const $ = id => document.getElementById(id)
+const node = (name, attrs, parent, text) => {
+  const n = document.createElementNS('http://www.w3.org/2000/svg', name)
+  for (const k in attrs) n.setAttribute(k, attrs[k])
+  if (text !== undefined) n.textContent = text
+  parent.append(n)
+  return n
+}
+const html = (name, parent, text) => {
+  const n = document.createElement(name)
+  if (text !== undefined) n.textContent = text
+  parent.append(n)
+  return n
+}
+const pct = x => (100 * x).toFixed(1) + '%'
+const num = x => String(Number(x.toPrecision(4)))
+const cols = d.features.length
+function why(i, legend) {
+  const t = $('why'); t.textContent = ''
+  const rows = d.features.map((f, j) => ({ f, v: d.shown.length ? d.shown[i * cols + j] || 'missing' : num(d.values[i * cols + j]), e: d.effects.length ? d.effects[i * cols + j] : 0 }))
+  if (d.effects.length) rows.sort((a, b) => Math.abs(b.e) - Math.abs(a.e))
+  const most = Math.max(1e-9, ...rows.map(r => Math.abs(r.e)))
+  const head = html('tr', t)
+  html('th', head, 'Feature'); html('th', head, 'Value')
+  if (d.effects.length) html('th', head, legend)
+  for (const r of rows) {
+    const tr = html('tr', t)
+    html('td', tr, r.f); html('td', tr, r.v).className = 'n'
+    if (!d.effects.length) continue
+    const td = html('td', tr); td.className = 'push'
+    const s = node('svg', { viewBox: '0 0 200 14', width: '100%', role: 'img', 'aria-label': num(r.e) }, td)
+    const w = 96 * Math.abs(r.e) / most
+    node('title', {}, s, num(r.e))
+    node('line', { x1: 100, x2: 100, y1: 0, y2: 14, stroke: 'var(--line)' }, s)
+    node('rect', { x: r.e < 0 ? 100 - w : 100, y: 2, width: w, height: 10, fill: r.e < 0 ? 'var(--neg)' : 'var(--pos)' }, s)
+  }
+}
+"##
+
+priv fn filled(page: str, title: str, data: str) -> str {
+    let name = title.replace("&", "&amp;").replace("<", "&lt;").replace("@", "&#64;")
+    // The data comes last, so that nothing in it is taken for a gap to fill.
+    // `<` never leaves the data as itself, so no text in it can close the script.
+    page.replace("@LOOK@", REPORT_LOOK).replace("@PARTS@", REPORT_PARTS).replace("@TITLE@", name).replace("@DATA@", data.replace("<", "\\u003c"))
+}

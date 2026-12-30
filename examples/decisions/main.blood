@@ -1,0 +1,88 @@
+/// A model gives the chance, and rules in a text file say what to do with it.
+namespace decisions
+
+struct Rule { action: str, condition: cel.Program }
+
+pub fn main() -> u8 fails { redcell.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        decide() catch {
+            cel.Error { detail, .. } => {
+                say("rules.txt: $detail\n")?
+                return 1
+            }
+            _ => ?
+        }
+        0
+    }
+}
+
+fn decide() -> () needs { std.sys.Fs, std.sys.Stdio } fails { redcell.Error, cel.Error, std.sys.IoError } {
+    let text = std.bytes.to_str(std.sys.Fs.read("rules.txt")?) catch { _ => fail cel.Error.new(.InvalidArgument, "rules.txt is not UTF-8 text") }
+    let rules = load_rules(text)?
+
+    let flats = redcell.read_csv("../demo/flats.csv", redcell.CsvReader {})?.drop_missing(["sold_in_90_days", "area", "price", "town"])?
+    let (learn, unseen) = flats.split(redcell.Split { share: 0.3, seed: 1, even: "sold_in_90_days" })?
+    let features: Vec<str> = ["town", "area", "age", "sea_m", "sea_view", "price"]
+    let model = redcell.train(learn, redcell.Training { target: "sold_in_90_days", learner: .Logistic {}, features: features.clone() })?
+    let chances = model.chances(unseen, "yes")?
+
+    let counts: Vec<u64> = Vec.filled(rules.len(), 0)
+    let env = cel.Env.new()
+    for r in 0..unseen.rows() {
+        env.bind("chance", .Double(chances[r]))?
+        env.bind("flat", describe_flat(unseen, features, r)?)?
+        let chosen = first_match(rules, env)?
+        if chosen < rules.len() { counts[chosen] += 1 }
+        if r < 8 {
+            let action = if chosen < rules.len() { rules[chosen].action.clone() } else { "no rule fits" }
+            say("flat $r: ${std.f64.round(100.0 * chances[r])}% -> $action\n")?
+        }
+    }
+    say("\nall ${unseen.rows()} unseen flats:\n")?
+    for i in 0..rules.len() { say("${counts[i]} x ${rules[i].action}\n")? }
+}
+
+/// Refuses a rule with a mistake in it before any flat is looked at.
+fn load_rules(text: str) -> Vec<Rule> fails { cel.Error } {
+    let declarations = cel.Declarations.new()
+    declarations.declare("chance", .Double)?
+    declarations.declare("flat", cel.Type.map(.String, .Dyn))?
+    let options = cel.Options { declarations: .Some(move declarations) }
+    let rules: Vec<Rule> = []
+    for line in text.lines() {
+        if line.trim().is_empty() || line.starts_with("#") { continue }
+        let colon = line.find(":") catch { _ => fail cel.Error.new(.InvalidArgument, "a rule needs a colon: $line") }
+        let condition = cel.compile_with(line[colon + 1..line.len()].trim(), options) catch { e => fail named(e, line[0..colon]) }
+        if !(condition.result_type() is .Some(.Bool)) { fail cel.Error.new(.InvalidArgument, "a rule has to be a condition: $line") }
+        rules.push(Rule { action: line[0..colon].clone(), condition })
+    }
+    rules
+}
+
+/// The place of the first rule that says yes, or the number of rules.
+fn first_match(rules: [Rule], env: cel.Env) -> u64 fails { cel.Error } {
+    for i in 0..rules.len() {
+        let is_met = rules[i].condition.eval_bool(env) catch { e => fail named(e, rules[i].action) }
+        if is_met { return i }
+    }
+    rules.len()
+}
+
+/// The same mistake, with the name of the rule it is in.
+fn named(e: cel.Error, action: str) -> cel.Error { cel.Error.new(e.kind, "$action: ${e.message()}") }
+
+fn describe_flat(t: redcell.Table, columns: [str], row: u64) -> cel.Value fails { redcell.Error, cel.Error } {
+    let fields: Vec<(str, cel.Value)> = []
+    for name in columns {
+        let value: cel.Value = match t.cell(name, row)? {
+            .Missing => .Null
+            .Number(x) => .Double(x)
+            .Text(s) => .String(s.clone())
+            .Flag(b) => .Bool(b)
+        }
+        fields.push((name.clone(), move value))
+    }
+    cel.Value.object(move fields)?
+}
+
+fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(text)? }

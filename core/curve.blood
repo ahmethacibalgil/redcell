@@ -1,0 +1,88 @@
+/// What a threshold does to a classifier's answers.
+namespace redcell
+
+/// The four counts when every case that scores `threshold` or more is flagged.
+@derive(Copy, Eq, Show, std.Json) pub struct Point {
+    /// Above 1 for the point where nothing is flagged.
+    pub threshold: f64
+    pub hits: u64
+    pub false_alarms: u64
+    pub misses: u64
+    pub clears: u64
+}
+
+pub fn Point.recall(p: Point) -> f64 { share(p.hits, p.hits + p.misses) }
+
+pub fn Point.false_alarm_rate(p: Point) -> f64 { share(p.false_alarms, p.false_alarms + p.clears) }
+
+/// 1 when nothing is flagged, as no alarm was false.
+pub fn Point.precision(p: Point) -> f64 {
+    let flagged = p.hits + p.false_alarms
+    if flagged == 0 { 1.0 } else { share(p.hits, flagged) }
+}
+
+priv fn share(part: u64, whole: u64) -> f64 {
+    if whole == 0 { 0.0 } else { part.to_f64() / whole.to_f64() }
+}
+
+priv fn check_scores(truth: [bool], scores: [f64]) fails { Error } {
+    if truth.len() == 0 { fail .Empty }
+    if truth.len() != scores.len() { fail .Shape { expected: truth.len(), actual: scores.len() } }
+    let positives: u64 = 0
+    for i in 0..truth.len() {
+        if !(scores[i] >= 0.0 && scores[i] <= 1.0) { fail .BadScore { row: i } }
+        if truth[i] { positives += 1 }
+    }
+    if positives == 0 || positives == truth.len() { fail .OneClass }
+}
+
+/// One point per distinct score, from flagging nothing to flagging everything.
+pub fn curve(truth: [bool], scores: [f64]) -> Vec<Point> fails { Error } {
+    check_scores(truth, scores)?
+    let order: Vec<(f64, bool)> = []
+    let positives: u64 = 0
+    for i in 0..truth.len() {
+        order.push((scores[i], truth[i]))
+        if truth[i] { positives += 1 }
+    }
+    order.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    let negatives = truth.len() - positives
+    let points: Vec<Point> = [Point { threshold: 2.0, hits: 0, false_alarms: 0, misses: positives, clears: negatives }]
+    let hits: u64 = 0
+    let false_alarms: u64 = 0
+    for i in 0..order.len() {
+        if order[i].1 { hits += 1 } else { false_alarms += 1 }
+        // Equal scores cross the threshold together.
+        if i + 1 == order.len() || order[i + 1].0 != order[i].0 {
+            points.push(Point { threshold: order[i].0, hits, false_alarms, misses: positives - hits, clears: negatives - false_alarms })
+        }
+    }
+    points
+}
+
+/// The area under the ROC curve: how often a positive case outscores a negative one, ties counting half.
+pub fn area(points: [Point]) -> f64 {
+    let total = 0.0
+    for i in 1..points.len() {
+        let (a, b) = (points[i - 1], points[i])
+        total += (b.false_alarm_rate() - a.false_alarm_rate()) * (a.recall() + b.recall()) / 2.0
+    }
+    total
+}
+
+/// The place of the cheapest point. The first one wins a tie.
+pub fn cheapest(points: [Point], false_alarm_cost: f64, miss_cost: f64) -> u64 fails { Error } {
+    if points.len() == 0 { fail .Empty }
+    if !(false_alarm_cost >= 0.0 && std.f64.is_finite(false_alarm_cost)) { fail .BadOption { name: "false_alarm_cost" } }
+    if !(miss_cost >= 0.0 && std.f64.is_finite(miss_cost)) { fail .BadOption { name: "miss_cost" } }
+    let best: u64 = 0
+    let lowest = std.f64.INFINITY
+    for i in 0..points.len() {
+        let cost = points[i].false_alarms.to_f64() * false_alarm_cost + points[i].misses.to_f64() * miss_cost
+        if cost < lowest {
+            lowest = cost
+            best = i
+        }
+    }
+    best
+}

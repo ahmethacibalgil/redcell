@@ -1,0 +1,40 @@
+/// What can go wrong.
+namespace redcell
+
+@derive(Eq, Show) pub enum Error {
+    /// There are no rows, or no usable cells.
+    Empty
+    /// Two inputs disagree on a length.
+    Shape { expected: u64, actual: u64 }
+    /// The score of this case is not a number from 0 to 1.
+    BadScore { row: u64 }
+    /// A feature value or effect of this case is not finite.
+    NonFinite { row: u64 }
+    /// Every case has the same true answer, so there is nothing to tell apart.
+    OneClass
+    NoColumn { name: str }
+    DuplicateColumn { name: str }
+    /// The model was not trained on this class.
+    NoClass { name: str }
+    /// The column holds another kind of data than the call needs.
+    WrongKind { name: str, needed: str }
+    /// This cell cannot be turned into the kind asked for.
+    BadCell { name: str, row: u64 }
+    /// This line of the file has more or fewer fields than the header.
+    Ragged { line: u64, expected: u64, actual: u64 }
+    /// Broken quotes or an oversized field, at or after this line.
+    BadCsv { line: u64 }
+    NotUtf8 { line: u64 }
+    /// The columns follow from one another, so no single answer exists. A larger `alpha` helps.
+    Singular
+    /// The model would need too many weights for this method.
+    TooWide { weights: u64 }
+    /// The task does not suit the method, such as text to predict with a line.
+    WrongTask
+    /// This text is no saved model, or it was changed.
+    BadModel
+    /// The input is over a limit that the caller can raise.
+    TooLarge { most: u64 }
+    /// An option is outside its range.
+    BadOption { name: str }
+}

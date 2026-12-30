@@ -1,0 +1,60 @@
+namespace redcell
+
+test "the area matches scikit-learn's documented example" {
+    let points = curve([false, false, true, true], [0.1, 0.4, 0.35, 0.8])?
+    assert points.len() == 5
+    assert area(points) == 0.75
+}
+
+test "equal scores cross the threshold together" {
+    let points = curve([true, false, true, false], [0.5, 0.5, 0.5, 0.5])?
+    assert points.len() == 2
+    assert points[1] == Point { threshold: 0.5, hits: 2, false_alarms: 2, misses: 0, clears: 0 }
+    assert area(points) == 0.5
+}
+
+test "a costly miss lowers the threshold" {
+    let points = curve([false, false, true, true], [0.1, 0.4, 0.35, 0.8])?
+    assert points[cheapest(points, 10.0, 1.0)?].threshold == 0.8
+    assert points[cheapest(points, 1.0, 10.0)?].threshold == 0.35
+}
+
+test "bad input is refused" {
+    assert (try curve([], [])) == .Err(Error.Empty)
+    assert (try curve([true, false], [0.5])) == .Err(Error.Shape { expected: 2, actual: 1 })
+    assert (try curve([true, false], [0.5, 1.5])) == .Err(Error.BadScore { row: 1 })
+    assert (try curve([true, false], [std.f64.NAN, 0.5])) == .Err(Error.BadScore { row: 0 })
+    assert (try curve([true, true], [0.5, 0.6])) == .Err(Error.OneClass)
+}
+
+test "every point agrees with counting by hand" (seed: u64, mut tape: std.Tape) {
+    let truth: Vec<bool> = [true, false]
+    let scores: Vec<f64> = [tape.pick(9).to_f64() / 8.0, tape.pick(9).to_f64() / 8.0]
+    for _ in 0..tape.pick(20) {
+        truth.push(tape.pick(2) == 1)
+        scores.push(tape.pick(9).to_f64() / 8.0)
+    }
+    let points = curve(truth, scores)?
+    for p in points {
+        let (hits, false_alarms, misses, clears) = (0u64, 0u64, 0u64, 0u64)
+        for i in 0..truth.len() {
+            let is_flagged = scores[i] >= p.threshold
+            if truth[i] && is_flagged { hits += 1 }
+            if truth[i] && !is_flagged { misses += 1 }
+            if !truth[i] && is_flagged { false_alarms += 1 }
+            if !truth[i] && !is_flagged { clears += 1 }
+        }
+        assert p == Point { threshold: p.threshold, hits, false_alarms, misses, clears }
+    }
+    // The area is also the chance that a positive case outscores a negative one.
+    let (wins, pairs) = (0.0f64, 0.0f64)
+    for i in 0..truth.len() {
+        for j in 0..truth.len() {
+            if truth[i] && !truth[j] {
+                pairs += 1.0
+                if scores[i] > scores[j] { wins += 1.0 } else if scores[i] == scores[j] { wins += 0.5 }
+            }
+        }
+    }
+    assert std.f64.abs(area(points) - wins / pairs) < 1e-12
+}

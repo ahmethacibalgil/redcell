@@ -1,0 +1,75 @@
+/// Trees that each correct the ones before them.
+namespace redcell
+
+/// Every round adds one tree per output, and `rate` of what it says. The outputs are amounts or log-odds.
+@derive(std.Json) priv struct Boosted { base: Vec<f64>, rate: f64, trees: Vec<Tree> }
+
+priv fn boosted_at(b: Boosted, x: [f64]) -> Vec<f64> {
+    let out = b.base.clone()
+    for i in 0..b.trees.len() { out[i % out.len()] += b.rate * b.trees[i].nodes[leaf_at(b.trees[i], x)].value[0] }
+    out
+}
+
+/// The chance of each class. Two classes share one output.
+priv fn chances_of(z: [f64]) -> Vec<f64> {
+    if z.len() == 1 { return [sigmoid(-z[0]), sigmoid(z[0])] }
+    let top = quantile(z, 1.0)
+    let total: f64 = 0.0
+    let out: Vec<f64> = []
+    for v in z {
+        out.push(std.f64.exp(v - top))
+        total += std.f64.exp(v - top)
+    }
+    [v / total for v in out]
+}
+
+priv fn fit_boosted(x: Matrix, goal: Goal, rounds: u64, rate: f64, g: Growth) -> Boosted {
+    let outputs: u64 = if goal.classes <= 2 { 1 } else { goal.classes }
+    let base: Vec<f64> = []
+    if goal.classes == 0 { base.push(mean(goal.y)) }
+    else {
+        let shares = node_value(goal, [i for i in 0..x.rows])
+        if outputs == 1 { base.push(std.f64.ln(shares[1] / shares[0])) }
+        else { for p in shares { base.push(std.f64.ln(p)) } }
+    }
+    let said: Vec<Vec<f64>> = [base.clone() for _ in 0..x.rows]
+    let s = sort_rows(x)
+    let trees: Vec<Tree> = []
+    for _ in 0..rounds {
+        // All trees of a round start from the same answers.
+        let chances: Vec<Vec<f64>> = if goal.classes == 0 { [] } else { [chances_of(z) for z in said] }
+        let news: Vec<Tree> = []
+        for o in 0..outputs {
+            // The class whose chance this output raises.
+            let k = if outputs == 1 { 1u64 } else { o }
+            let miss: Vec<f64> = []
+            for r in 0..x.rows {
+                miss.push(if goal.classes == 0 { goal.y[r] - said[r][0] }
+                    else { (if goal.y[r].to_u64() == k { 1.0 } else { 0.0 }) - chances[r][k] })
+            }
+            let tree = grow(x, s, Goal { classes: 0, y: miss.clone() }, [i for i in 0..x.rows], g)
+            if goal.classes > 0 { to_log_odds(mut tree, x, miss, [c[k] for c in chances], outputs) }
+            news.push(move tree)
+        }
+        for o in 0..outputs {
+            for r in 0..x.rows { said[r][o] += rate * news[o].nodes[leaf_at(news[o], x.row(r))].value[0] }
+        }
+        for t in news { trees.push(t.clone()) }
+    }
+    Boosted { base, rate, trees }
+}
+
+/// Turns the mean miss in every node into the step in log-odds that would mend it, by one step of Newton's method.
+priv fn to_log_odds(mut t: Tree, x: Matrix, miss: [f64], chances: [f64], outputs: u64) {
+    let total: Vec<f64> = Vec.filled(t.nodes.len(), 0.0)
+    let bend: Vec<f64> = Vec.filled(t.nodes.len(), 0.0)
+    for r in 0..x.rows {
+        for at in path(t, x.row(r)) {
+            total[at] += miss[r]
+            bend[at] += chances[r] * (1.0 - chances[r])
+        }
+    }
+    // With an output for every class, a step of one is partly undone by the others.
+    let part = if outputs == 1 { 1.0 } else { (outputs - 1).to_f64() / outputs.to_f64() }
+    for i in 0..t.nodes.len() { t.nodes[i].value[0] = if bend[i] < 1e-150 { 0.0 } else { part * total[i] / bend[i] } }
+}

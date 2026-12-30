@@ -1,0 +1,379 @@
+/// Every change gives a new table and leaves the old one as it was.
+namespace redcell
+
+/// Only these columns, in this order.
+pub fn Table.select(t: Table, names: [str]) -> Table fails { Error } {
+    let out = Table { columns: [], rows: t.rows }
+    for i in columns_at(t, names)? { out.columns.push(t.columns[i].clone()) }
+    check_names(out)?
+    out
+}
+
+/// All columns but these.
+pub fn Table.drop(t: Table, names: [str]) -> Table fails { Error } {
+    let gone = columns_at(t, names)?
+    let out = Table { columns: [], rows: t.rows }
+    for i in 0..t.columns.len() { if !gone.contains(i) { out.columns.push(t.columns[i].clone()) } }
+    out
+}
+
+pub fn Table.rename(t: Table, from: str, to: str) -> Table fails { Error } {
+    let i = column_at(t, from)?
+    let out = t.clone()
+    out.columns[i].name = to.clone()
+    check_names(out)?
+    out
+}
+
+priv fn check_names(t: Table) fails { Error } {
+    for i in 0..t.columns.len() {
+        for j in 0..i { if t.columns[i].name == t.columns[j].name { fail .DuplicateColumn { name: t.columns[i].name.clone() } } }
+    }
+}
+
+/// The table with one column's cells changed.
+priv fn swapped(t: Table, name: str, move data: Data) -> Table fails { Error } {
+    let out = t.clone()
+    out.put(name, data)?
+    out
+}
+
+/// One row, to ask for its cells.
+@derive(Copy) pub struct Row { priv table: view Table, pub at: u64 }
+
+pub fn Row.cell(r: Row, name: str) -> Cell fails { Error } { r.table.cell(name, r.at)? }
+
+/// NaN when the number is missing, which is neither above nor below anything.
+pub fn Row.number(r: Row, name: str) -> f64 fails { Error } {
+    match r.table.cell(name, r.at)? {
+        .Number(x) => x
+        .Missing => std.f64.NAN
+        .Text(_) => fail .WrongKind { name: name.clone(), needed: "number" }
+        .Flag(_) => fail .WrongKind { name: name.clone(), needed: "number" }
+    }
+}
+
+/// Empty when the text is missing.
+pub fn Row.text(r: Row, name: str) -> str fails { Error } { r.table.cell(name, r.at)?.text() }
+
+/// The rows for which `keep` says yes.
+pub fn Table.filter(t: Table, keep: Row -> bool fails E) -> Table fails E {
+    let rows: Vec<Option<u64>> = []
+    for i in 0..t.rows { if keep(Row { table: t, at: i })? { rows.push(.Some(i)) } }
+    picked(t, rows)
+}
+
+/// Rows without a missing cell in these columns. No names means all columns.
+pub fn Table.drop_missing(t: Table, names: [str]) -> Table fails { Error } {
+    let columns = if names.len() == 0 { [i for i in 0..t.columns.len()] } else { columns_at(t, names)? }
+    let rows: Vec<Option<u64>> = []
+    for r in 0..t.rows {
+        let is_whole = true
+        for c in columns { if t.columns[c].data.is_missing(r) { is_whole = false } }
+        if is_whole { rows.push(.Some(r)) }
+    }
+    picked(t, rows)
+}
+
+/// The first of every set of rows that are equal in these columns. No names means all columns.
+pub fn Table.drop_repeats(t: Table, names: [str]) -> Table fails { Error } {
+    let gone = Set.new<u64>()
+    for r in t.repeats(names)? { gone.insert(r) }
+    let rows: Vec<Option<u64>> = []
+    for r in 0..t.rows { if !gone.contains(r) { rows.push(.Some(r)) } }
+    picked(t, rows)
+}
+
+/// What goes into the missing cells of a column.
+pub enum Fill {
+    Mean
+    Median
+    /// The value that occurs most.
+    Common
+    /// The last cell above that is not missing.
+    Above
+    Below
+    /// A straight line between the numbers around the gap. Gaps at the ends stay.
+    Between
+    With(Cell)
+}
+
+pub fn Table.fill(t: Table, name: str, how: Fill) -> Table fails { Error } {
+    let d = t.data(name)?
+    let n = d.len()
+    match how {
+        .Mean => filled_with(t, name, .Number(mean(needed_numbers(d, name)?)))?
+        .Median => filled_with(t, name, .Number(median(needed_numbers(d, name)?)))?
+        .Common => {
+            let found = counted(d)
+            if found.is_empty() { fail .Empty }
+            filled_with(t, name, found[0].0)?
+        }
+        .Above => {
+            let from: Vec<Option<u64>> = []
+            let last: Option<u64> = .None
+            for i in 0..n {
+                if !d.is_missing(i) { last = .Some(i) }
+                from.push(last)
+            }
+            taken_from(t, name, from)?
+        }
+        .Below => {
+            let from: Vec<Option<u64>> = []
+            let last: Option<u64> = .None
+            for k in 0..n {
+                let i = n - 1 - k
+                if !d.is_missing(i) { last = .Some(i) }
+                from.push(last)
+            }
+            from.reverse()
+            taken_from(t, name, from)?
+        }
+        .Between => {
+            let v = needed_numbers(d, name)?
+            let last: Option<u64> = .None
+            for i in 0..n {
+                if d.is_missing(i) { continue }
+                if last is .Some(a) {
+                    let (low, high) = (v[a], v[i])
+                    for k in a + 1..i { v[k] = low + (high - low) * (k - a).to_f64() / (i - a).to_f64() }
+                }
+                last = .Some(i)
+            }
+            swapped(t, name, .Numbers(v))?
+        }
+        .With(cell) => filled_with(t, name, cell)?
+    }
+}
+
+priv fn needed_numbers(d: Data, name: str) -> Vec<f64> fails { Error } {
+    if d is .Numbers(v) { v.clone() } else { fail .WrongKind { name: name.clone(), needed: "number" } }
+}
+
+priv fn taken_from(t: Table, name: str, from: [Option<u64>]) -> Table fails { Error } {
+    let one = Table { columns: [Column { name: name.clone(), data: t.columns[column_at(t, name)?].data.clone() }], rows: t.rows }
+    let moved = picked(one, from)
+    swapped(t, name, moved.columns[0].data.clone())?
+}
+
+priv fn filled_with(t: Table, name: str, cell: Cell) -> Table fails { Error } {
+    // A column with no numbers has no mean.
+    if cell is .Number(x) { if !std.f64.is_finite(x) { fail .Empty } }
+    let data = match (t.data(name)?, cell) {
+        (.Numbers(v), .Number(x)) => {
+            let out: Vec<f64> = []
+            for a in v { out.push(if std.f64.is_nan(a) { x } else { a }) }
+            Data.Numbers(out)
+        }
+        (.Texts(v), .Text(x)) => {
+            let out: Vec<Option<str>> = []
+            for a in v { out.push(if a.is_none() { .Some(x.clone()) } else { a.clone() }) }
+            Data.Texts(out)
+        }
+        (.Flags(v), .Flag(x)) => {
+            let out: Vec<Option<bool>> = []
+            for a in v { out.push(if a.is_none() { .Some(x) } else { a }) }
+            Data.Flags(out)
+        }
+        (d, _) => fail .WrongKind { name: name.clone(), needed: d.kind() }
+    }
+    swapped(t, name, data)?
+}
+
+/// Every cell equal to `from` becomes `to`. `.Missing` on either side marks or fills missing cells.
+pub fn Table.replace(t: Table, name: str, from: Cell, to: Cell) -> Table fails { Error } {
+    let d = t.data(name)?
+    let cells: Vec<Cell> = []
+    for i in 0..d.len() {
+        let c = d.at(i)
+        cells.push(if c == from { to.clone() } else { c })
+    }
+    swapped(t, name, gather(cells, t.data(name)?.kind()))?
+}
+
+/// Changes every number that is not missing.
+pub fn Table.map_numbers(t: Table, name: str, change: f64 -> f64) -> Table fails { Error } {
+    let out: Vec<f64> = []
+    for x in needed_numbers(t.data(name)?, name)? { out.push(if std.f64.is_nan(x) { x } else { change(x) }) }
+    swapped(t, name, .Numbers(out))?
+}
+
+/// Changes every text that is not missing.
+pub fn Table.map_texts(t: Table, name: str, change: (move str) -> str) -> Table fails { Error } {
+    let d = t.data(name)?
+    let .Texts(v) = d else { fail .WrongKind { name: name.clone(), needed: "text" } }
+    let out: Vec<Option<str>> = []
+    for s in v {
+        let .Some(x) = s else {
+            out.push(.None)
+            continue
+        }
+        let own = x.clone()
+        out.push(.Some(change(move own)))
+    }
+    swapped(t, name, .Texts(out))?
+}
+
+/// Drops the spaces around every text and makes runs of spaces inside it one space.
+pub fn Table.tidy(t: Table, name: str) -> Table fails { Error } {
+    t.map_texts(name) { move s => one_spaced(s) }?
+}
+
+priv fn one_spaced(s: str) -> str {
+    let out = ""
+    for word in s.split(" ") {
+        let w = word.trim()
+        if !w.is_empty() {
+            if !out.is_empty() { out.push(" ") }
+            out.push(w)
+        }
+    }
+    out
+}
+
+/// Numbers outside the limits move to the nearest limit.
+pub fn Table.clip(t: Table, name: str, low: f64, high: f64) -> Table fails { Error } {
+    if !(low <= high) { fail .BadOption { name: "low" } }
+    t.map_numbers(name) { x => std.f64.clamp(x, low, high) }?
+}
+
+/// What to do with a text that is no number.
+@derive(Copy, Eq, Show) pub enum Misfit { Refuse, Missing }
+
+pub fn Table.to_numbers(t: Table, name: str, misfit: Misfit) -> Table fails { Error } {
+    let d = t.data(name)?
+    let out: Vec<f64> = []
+    for i in 0..d.len() {
+        out.push(match d.at(i) {
+            .Number(x) => x
+            .Flag(b) => if b { 1.0 } else { 0.0 }
+            .Missing => std.f64.NAN
+            .Text(s) => {
+                let x = std.num.parse_f64(s.trim()) ?? std.f64.NAN
+                if std.f64.is_nan(x) && misfit == .Refuse { fail .BadCell { name: name.clone(), row: i } }
+                x
+            }
+        })
+    }
+    swapped(t, name, .Numbers(out))?
+}
+
+pub fn Table.to_texts(t: Table, name: str) -> Table fails { Error } {
+    let d = t.data(name)?
+    let out: Vec<Option<str>> = []
+    for i in 0..d.len() { out.push(if d.is_missing(i) { .None } else { .Some(d.at(i).text()) }) }
+    swapped(t, name, .Texts(out))?
+}
+
+/// Which way to sort. Missing cells come last both ways.
+@derive(Copy, Eq, Show) pub enum Way { Up, Down }
+
+/// Sorts by the first column, equal rows by the second and so on. Rows equal in all keep their order.
+pub fn Table.sort(t: Table, by: [(str, Way)]) -> Table fails { Error } {
+    let keys: Vec<(u64, Way)> = []
+    for b in by { keys.push((column_at(t, b.0)?, b.1)) }
+    let order = [i for i in 0..t.rows]
+    order.sort_by { a, b =>
+        let result = Ordering.Equal
+        for k in keys {
+            let d = t.columns[k.0].data
+            result = match (d.is_missing(a), d.is_missing(b)) {
+                (true, true) => .Equal
+                (true, false) => .Greater
+                (false, true) => .Less
+                (false, false) => {
+                    let o = compare_cells(d, a, b)
+                    if k.1 == .Up { o } else { o.reverse() }
+                }
+            }
+            if result != .Equal { break }
+        }
+        result
+    }
+    t.take(order)?
+}
+
+priv fn compare_cells(d: Data, a: u64, b: u64) -> Ordering {
+    match d {
+        .Numbers(v) => compare(v[a], v[b])
+        .Texts(v) => match (v[a], v[b]) { (.Some(x), .Some(y)) => std.text.cmp(x, y), _ => .Equal }
+        .Flags(v) => compare(if v[a] ?? false { 1.0 } else { 0.0 }, if v[b] ?? false { 1.0 } else { 0.0 })
+    }
+}
+
+/// The rows of `other` below the rows of `t`. Both need the same columns, in any order.
+pub fn Table.append(t: Table, other: Table) -> Table fails { Error } {
+    if t.columns.len() != other.columns.len() { fail .Shape { expected: t.columns.len(), actual: other.columns.len() } }
+    let out = Table { columns: [], rows: t.rows + other.rows }
+    for c in t.columns {
+        let d = other.data(c.name)?
+        let cells: Vec<Cell> = []
+        for i in 0..c.data.len() { cells.push(c.data.at(i)) }
+        for i in 0..d.len() { cells.push(d.at(i)) }
+        // Keep the kind even if every cell is missing.
+        let is_same = c.data.kind() == d.kind()
+        if !is_same && c.data.missing() < c.data.len() && d.missing() < d.len() { fail .WrongKind { name: c.name.clone(), needed: c.data.kind() } }
+        out.columns.push(Column { name: c.name.clone(), data: gather(cells, if c.data.missing() < c.data.len() { c.data.kind() } else { d.kind() }) })
+    }
+    out
+}
+
+/// Splits dates written as `2026-12-29`, with or without a time after them, into new columns:
+/// `NAME year`, `NAME month`, `NAME day` and `NAME weekday`, where Monday is 1.
+pub fn Table.date_parts(t: Table, name: str, misfit: Misfit) -> Table fails { Error } {
+    let .Texts(v) = t.data(name)? else { fail .WrongKind { name: name.clone(), needed: "text" } }
+    let (years, months, days, weekdays): (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [], [])
+    for i in 0..v.len() {
+        let date: Option<(u64, u64, u64)> = match v[i] { .Some(s) => parse_date(s), .None => .None }
+        if date.is_none() && v[i].is_some() && misfit == .Refuse { fail .BadCell { name: name.clone(), row: i } }
+        if date is .Some(d) {
+            years.push(d.0.to_f64())
+            months.push(d.1.to_f64())
+            days.push(d.2.to_f64())
+            weekdays.push(weekday(d.0, d.1, d.2).to_f64())
+        } else {
+            years.push(std.f64.NAN)
+            months.push(std.f64.NAN)
+            days.push(std.f64.NAN)
+            weekdays.push(std.f64.NAN)
+        }
+    }
+    let out = t.clone()
+    add(mut out, "$name year", .Numbers(years))?
+    add(mut out, "$name month", .Numbers(months))?
+    add(mut out, "$name day", .Numbers(days))?
+    add(mut out, "$name weekday", .Numbers(weekdays))?
+    out
+}
+
+priv fn parse_date(text: str) -> Option<(u64, u64, u64)> {
+    let s = text.trim()
+    if s.len() < 10 || (s.len() > 10 && s.byte(10) != 'T' && s.byte(10) != ' ') { return .None }
+    let parts: Vec<u64> = [0, 0, 0]
+    let at: u64 = 0
+    for i in 0..10u64 {
+        let b = s.byte(i)
+        if i == 4 || i == 7 {
+            if b != '-' { return .None }
+            at += 1
+        } else {
+            if b < '0' || b > '9' { return .None }
+            parts[at] = parts[at] * 10 + (b - '0').to_u64()
+        }
+    }
+    let (y, m, d) = (parts[0], parts[1], parts[2])
+    if y == 0 || m == 0 || m > 12 || d == 0 || d > month_length(y, m) { return .None }
+    .Some((y, m, d))
+}
+
+priv fn month_length(y: u64, m: u64) -> u64 {
+    if m == 2 { return if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 29 } else { 28 } }
+    if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+}
+
+/// Monday is 1, Sunday 7. By Zeller's rule.
+priv fn weekday(y: u64, m: u64, d: u64) -> u64 {
+    let (yy, mm) = if m < 3 { (y - 1, m + 12) } else { (y, m) }
+    let h = (d + 13 * (mm + 1) / 5 + yy + yy / 4 - yy / 100 + yy / 400) % 7
+    (h + 5) % 7 + 1
+}

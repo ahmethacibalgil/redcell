@@ -1,0 +1,7 @@
+/// From a messy CSV file to a trained, tested and saved model.
+Package {
+    name: "demo"
+    entry: "demo.main"
+    caps: [.Fs, .Scheduler, .Stdio]
+    deps: [Dep { name: "redcell", caps: [.Fs, .Scheduler] }]
+}

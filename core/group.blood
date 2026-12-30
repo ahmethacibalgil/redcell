@@ -266,7 +266,8 @@ priv fn quick_columns(t: Table, other: Table, on: [str], join: Join) -> Option<V
     if join == .All || on.len() != 1 || t.rows + other.rows > MOST_NUMBERS / (t.columns.len() + other.columns.len()) { return .None }
     let .Numbers(a) = t.columns[mine[0]].data else { return .None }
     let .Numbers(b) = other.columns[theirs[0]].data else { return .None }
-    if t.columns[mine[0]].data.missing() == t.rows { return .None }
+    let is_empty = for x in a { if x == x { break false } } else { true }
+    if is_empty { return .None }
     let .Some(places) = looked_up(a, b, join == .Both) else { return .None }
     let names = t.names()
     let out: Vec<Column> = []
@@ -350,18 +351,14 @@ priv fn matched(t: Table, other: Table, mine: [u64], theirs: [u64], join: Join) 
 
 /// The cells at these places, counted from 1. 0 gives a missing cell.
 priv fn picked_once(d: Data, places: [u32]) -> Data {
-    match d {
-        .Numbers(v) => {
-            let out: Vec<f64> = Vec.with_capacity(places.len())
-            for p in places { out.push(if p == 0 { std.f64.NAN } else { v[p.to_u64() - 1] }) }
-            .Numbers(out)
-        }
-        _ => pick(d, [if p == 0 { .None } else { .Some(p.to_u64() - 1) } for p in places])
-    }
+    let .Numbers(v) = d else { return pick(d, [if p == 0 { .None } else { .Some(p.to_u64() - 1) } for p in places]) }
+    let out: Vec<f64> = Vec.with_capacity(places.len())
+    for p in places { out.push(if p == 0 { std.f64.NAN } else { v[p.to_u64() - 1] }) }
+    .Numbers(out)
 }
 
-/// For each number of `a` the place in `b` that has it, counted from 1, or 0. Only if the numbers of `b` are whole, all different and close
-/// together. `.None` if not, or if one is not there and `is_strict`.
+/// For each number of `a` the place in `b` that has it, counted from 1, or 0. Only if the numbers of `b` are whole, all
+/// different and close together. `.None` if not, or if one is not there and `is_strict`.
 priv fn looked_up(a: [f64], b: [f64], is_strict: bool) -> Option<Vec<u32>> {
     let (low, high) = (std.f64.INFINITY, -std.f64.INFINITY)
     for x in b {
@@ -373,7 +370,7 @@ priv fn looked_up(a: [f64], b: [f64], is_strict: bool) -> Option<Vec<u32>> {
     for r in 0..b.len() {
         if b[r] != b[r] { continue }
         let at = (b[r] - low).to_u64()
-        if places[at] > 0 || at.to_f64() != b[r] - low || b[r] != std.f64.floor(b[r]) { return .None }
+        if places[at] > 0 || b[r] != std.f64.floor(b[r]) { return .None }
         places[at] = (r + 1).to_u32()
     }
     let out: Vec<u32> = Vec.with_capacity(a.len())

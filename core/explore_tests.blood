@@ -28,15 +28,17 @@ test "a join on whole numbers is the same as one on their texts" {
         b.put("n", .Numbers(theirs.clone()))?
         b.put("s", .Texts([as_key(x) for x in theirs]))?
         b.put("value", .Numbers([i.to_f64() * 0.5 for i in 0..keys]))?
+        b.put("word", .Texts([.Some("w$i") for i in 0..keys]))?
+        b.put("even", .Flags([.Some(i % 2 == 0) for i in 0..keys]))?
         let ways: Vec<Join> = [.Both, .Left, .All]
         for way in ways {
-            let one = a.select(["n", "row"])?.join(b.select(["n", "value"])?, ["n"], way)?
-            let two = a.select(["s", "row"])?.join(b.select(["s", "value"])?, ["s"], way)?
+            let one = a.select(["n", "row"])?.join(b.select(["n", "value", "word", "even"])?, ["n"], way)?
+            let two = a.select(["s", "row"])?.join(b.select(["s", "value", "word", "even"])?, ["s"], way)?
             let here = a.select(["n", "row"])?
-            here.join_here(b.select(["n", "value"])?, ["n"], way)?
+            here.join_here(b.select(["n", "value", "word", "even"])?, ["n"], way)?
             assert here.csv() == one.csv()
             assert one.rows == two.rows
-            for r in 0..one.rows { for name in ["row", "value"] { assert one.cell(name, r)?.text() == two.cell(name, r)?.text() } }
+            for r in 0..one.rows { for name in ["row", "value", "word", "even"] { assert one.cell(name, r)?.text() == two.cell(name, r)?.text() } }
         }
     }
 }

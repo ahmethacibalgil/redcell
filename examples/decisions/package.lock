@@ -22,10 +22,10 @@ Lock {
     LockedDep {
       name: "redcell"
       url: "https://github.com/ahmethacibalgil/redcell.git"
-      version: "0.2.0"
-      ref: "refs/tags/v0.2.0"
-      commit: "3681cea1bcf86323db48f061fc2cfac33f7c7b1d"
-      hash: "blake3:aec671aa36bba868eb583c4a2a41f50f2dbe241bc6c7c9af03e8ddc9de529ed2"
+      version: "0.3.0"
+      ref: "refs/tags/v0.3.0"
+      commit: "fff23c9c959b16bf1b5ea8a2399f392b1096534a"
+      hash: "blake3:16de523465dae6853f80f4cbb286c64ce691253cd861f407cba72e83904a0671"
       path: "core"
       deps: ["csv"]
       caps: [.Fs, .Scheduler]

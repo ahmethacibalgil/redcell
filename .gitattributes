@@ -1,0 +1,2 @@
+# Scripts that only check and measure the package. They are not part of it, so GitHub should not name it a Python project.
+tools/** linguist-vendored

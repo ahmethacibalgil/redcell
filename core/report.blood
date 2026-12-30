@@ -71,7 +71,7 @@ pub fn Exam.html(e: Exam) -> str fails { Error } {
 pub fn Model.exam(m: Model, t: Table, class: str, title: str) -> Exam fails { Error } {
     let known = t.drop_missing([m.target.clone()])?
     let truth_cells = known.data(m.target)?
-    let features = [r.name.clone() for r in m.recipe.rules]
+    let features = features_of(m.recipe)
     let wanted = plain(.Text(class.clone()))
     let negative = "not $class"
     // Rows of a class the model never saw are only known to be something else.
@@ -148,7 +148,7 @@ pub fn AmountExam.html(e: AmountExam) -> str fails { Error } {
 pub fn Model.amount_exam(m: Model, t: Table, title: str) -> AmountExam fails { Error } {
     if !m.classes.is_empty() { fail .WrongTask }
     let known = t.drop_missing([m.target.clone()])?
-    let features = [r.name.clone() for r in m.recipe.rules]
+    let features = features_of(m.recipe)
     AmountExam {
         title: title.clone()
         target: m.target.clone()

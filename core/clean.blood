@@ -143,6 +143,54 @@ pub fn Table.fill(t: Table, name: str, how: Fill) -> Table fails { Error } {
     }
 }
 
+/// Fills each gap from the `count` rows that are most alike in the columns `like`: with their mean for numbers, else
+/// with the value most of them have. Gaps in `like` count as the middle value. It looks at the whole table, so split
+/// the rows first if some are kept for a test.
+pub fn Table.fill_near(t: Table, name: str, like: [str], count: u64) -> Table fails { Error } {
+    if has(like, name) { fail .BadOption { name: "like" } }
+    let d = t.data(name)?
+    let known = [r for r in 0..t.rows if !d.is_missing(r)]
+    if known.is_empty() { fail .Empty }
+    if count == 0 || count > known.len() { fail .BadOption { name: "count" } }
+    let x = Recipe.learn(t, like, .Standard)?.apply(t)?
+    let own: Vec<f64> = []
+    for r in known { for v in x.row(r) { own.push(v) } }
+    let near = Matrix { rows: known.len(), cols: x.cols, data: move own }
+    let tree = nearby_of(near)
+    let (best, open): (Vec<(f64, u64)>, Vec<(f64, u64)>) = ([], [])
+    let cells: Vec<Cell> = []
+    for r in 0..t.rows {
+        if !d.is_missing(r) {
+            cells.push(d.at(r))
+            continue
+        }
+        nearest(tree, x.row(r), count, mut best, mut open)
+        let found = [known[b.1] for b in best]
+        cells.push(if d is .Numbers(v) { .Number(mean([v[k] for k in found])) } else { most_common([d.at(k) for k in found]) })
+    }
+    let out = t.clone()
+    out.columns[column_at(t, name)?].data = match d {
+        .Numbers(_) => .Numbers([if c is .Number(v) { v } else { std.f64.NAN } for c in cells])
+        .Texts(_) => .Texts([if c is .Text(v) { .Some(v.clone()) } else { .None } for c in cells])
+        .Flags(_) => .Flags([if c is .Flag(v) { .Some(v) } else { .None } for c in cells])
+    }
+    out
+}
+
+/// The first of the cells that are there most often.
+priv fn most_common(cells: [Cell]) -> Cell {
+    let (best, times): (Cell, u64) = (.Missing, 0)
+    for c in cells {
+        let n: u64 = 0
+        for other in cells { if other == c { n += 1 } }
+        if n > times {
+            best = c.clone()
+            times = n
+        }
+    }
+    best
+}
+
 priv fn needed_numbers(d: Data, name: str) -> Vec<f64> fails { Error } {
     if d is .Numbers(v) { v.clone() } else { fail .WrongKind { name: name.clone(), needed: "number" } }
 }

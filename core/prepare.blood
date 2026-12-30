@@ -54,6 +54,11 @@ pub fn Table.split(t: Table, o: Split) -> (Table, Table) fails { Error } {
     scale: f64
     /// Each of these values gets a column that is 1 where the cell has it.
     values: Vec<str>
+    /// The name of its column, if that is not the name of the column it comes from.
+    label: str = ""
+    source: Source = .Cell
+    fills: Option<FillsBy> = .None
+    moves: Vec<Move> = []
 }
 
 /// How to turn a table into numbers, learned from one table and the same for every other.
@@ -62,33 +67,14 @@ pub fn Table.split(t: Table, o: Split) -> (Table, Table) fails { Error } {
 /// Learn from the training rows only. What the test rows look like must not leak into the model.
 pub fn Recipe.learn(t: Table, columns: [str], scale: Scale) -> Recipe fails { Error } {
     if t.rows == 0 || columns.len() == 0 { fail .Empty }
+    learn_recipe(t, columns, scale, [], Goal { classes: 0, y: [] })?
+}
+
+priv fn learn_recipe(t: Table, columns: [str], scale: Scale, steps: [(str, Step)], goal: Goal) -> Recipe fails { Error } {
+    if t.rows == 0 || columns.len() == 0 { fail .Empty }
+    for s in steps { if !has(columns, s.0) { fail .NoColumn { name: s.0.clone() } } }
     let rules: Vec<Rule> = []
-    for name in columns {
-        let d = t.data(name)?
-        if d is .Numbers(v) {
-            // A column without a single number teaches nothing.
-            let fill = median(finite_only(v))
-            if std.f64.is_nan(fill) { fail .Empty }
-            let filled: Vec<f64> = []
-            for r in 0..v.len() {
-                if std.f64.is_infinite(v[r]) { fail .NonFinite { row: r } }
-                filled.push(if std.f64.is_nan(v[r]) { fill } else { v[r] })
-            }
-            let (shift, width) = match scale {
-                .Standard => (mean(filled), spread(filled))
-                .Range => (quantile(filled, 0.0), quantile(filled, 1.0) - quantile(filled, 0.0))
-                .Keep => (0.0f64, 1.0f64)
-            }
-            // A spread that rounding alone explains is none: dividing by it would blow up every new value.
-            // Numbers too large to square are refused.
-            if !std.f64.is_finite(shift) || !std.f64.is_finite(width) { fail .BadOption { name: "scale" } }
-            rules.push(Rule { name: name.clone(), is_number: true, fill, shift, scale: if width > 1e-15 * std.f64.abs(shift) { width } else { 1.0 }, values: [] })
-        } else {
-            let values = plain_values(d)
-            if values.is_empty() { fail .Empty }
-            rules.push(Rule { name: name.clone(), is_number: false, fill: 0.0, shift: 0.0, scale: 1.0, values })
-        }
-    }
+    for name in columns { for r in learn_steps(t, name, scale, steps, goal)? { rules.push(r.clone()) } }
     Recipe { rules }
 }
 
@@ -97,26 +83,50 @@ priv fn finite_only(v: [f64]) -> Vec<f64> { [x for x in v if std.f64.is_finite(x
 /// How many numbers each row becomes.
 pub fn Recipe.width(r: Recipe) -> u64 {
     let n: u64 = 0
-    for rule in r.rules { n += if rule.is_number { 1 } else { rule.values.len() } }
+    for rule in r.rules { n += rule_width(rule) }
     n
+}
+
+priv fn rule_width(r: Rule) -> u64 {
+    match r.source {
+        .Cell => if r.is_number { 1 } else { r.values.len() }
+        .Words { .. } => r.values.len()
+        .Hashed { slots } => slots
+        _ => 1
+    }
 }
 
 /// The names of the new columns, such as `city=Alanya`. `True` counts as `true` and `1.50` as `1.5`.
 pub fn Recipe.names(r: Recipe) -> Vec<str> {
     let out: Vec<str> = []
     for rule in r.rules {
-        if rule.is_number { out.push(rule.name.clone()) }
-        for v in rule.values { out.push("${rule.name}=${v}") }
+        match rule.source {
+            .Words { .. } => for v in rule.values { out.push("${rule.name}~${v}") }
+            .Hashed { slots } => for k in 0..slots { out.push("${rule.name}#${k}") }
+            _ => {
+                if rule.source is .Cell && !rule.is_number { for v in rule.values { out.push("${rule.name}=${v}") } }
+                else { out.push(if rule.label.is_empty() { rule.name.clone() } else { rule.label.clone() }) }
+            }
+        }
     }
     out
 }
 
-/// The column of the table that each new column came from.
+/// The columns of the table that the rules look at, each once.
+priv fn features_of(r: Recipe) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    for rule in r.rules { if seen.insert(rule.name.clone()) { out.push(rule.name.clone()) } }
+    out
+}
+
+/// The place in `features_of` of the column that each new column came from.
 priv fn origins(r: Recipe) -> Vec<u64> {
+    let features = features_of(r)
+    let index = Map.new<str, u64>()
+    for i in 0..features.len() { index.insert(features[i].clone(), i) }
     let out: Vec<u64> = []
-    for i in 0..r.rules.len() {
-        for _ in 0..if r.rules[i].is_number { 1u64 } else { r.rules[i].values.len() } { out.push(i) }
-    }
+    for rule in r.rules { for _ in 0..rule_width(rule) { out.push(index.lookup(rule.name) ?? 0) } }
     out
 }
 
@@ -129,13 +139,16 @@ pub fn Recipe.apply(r: Recipe, t: Table) -> Matrix fails { Error } {
     let at: u64 = 0
     for rule in r.rules {
         let d = t.data(rule.name)?
-        if rule.is_number {
-            let v: Vec<f64> = if d is .Numbers(x) { x.clone() } else if d.missing() == t.rows { Vec.filled(t.rows, std.f64.NAN) } else {
-                fail .WrongKind { name: rule.name.clone(), needed: "number" }
-            }
+        if rule.source is .Words { .. } || rule.source is .Hashed { .. } {
+            put_words(d, rule, width, at, mut data)
+            at += rule_width(rule)
+        } else if rule.is_number || !(rule.source is .Cell) {
+            let v = raw_numbers(rule, t)?
+            for i in 0..v.len() { if std.f64.is_infinite(v[i]) { fail .NonFinite { row: i } } }
+            v = filled_numbers(rule, t, move v)?
+            for m in rule.moves { for x in mut v { x = moved(m, x) } }
             for i in 0..v.len() {
-                if std.f64.is_infinite(v[i]) { fail .NonFinite { row: i } }
-                data[i * width + at] = ((if std.f64.is_nan(v[i]) { rule.fill } else { v[i] }) - rule.shift) / rule.scale
+                data[i * width + at] = (v[i] - rule.shift) / rule.scale
                 if !std.f64.is_finite(data[i * width + at]) { fail .NonFinite { row: i } }
             }
             at += 1

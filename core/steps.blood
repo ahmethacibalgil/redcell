@@ -1,0 +1,534 @@
+/// Ways to prepare a column beyond the usual scaling and splitting. All of them are learned from the training rows.
+namespace redcell
+
+/// A step for one column, given in `Training.steps`. Steps for the same column follow one another in their order.
+pub enum Step {
+    /// Numbers: scale by the median and the width of the middle half, so that outliers do not set the scale.
+    Robust
+    /// Numbers: bend a lopsided column into a bell, with the power that fits best (Yeo and Johnson's).
+    Bend
+    /// Numbers: the logarithm of 1 plus the number. Below 0 it is mirrored.
+    Log
+    /// Numbers: the place among the training rows, spread like a bell curve.
+    Ranks { points: u64 = 1000 }
+    /// Numbers: move what lies outside to the limit. These are shares of the rows, not values.
+    Clip { low: f64 = 0.01, high: f64 = 0.99 }
+    /// Numbers: add the square, and higher powers up to `degree`.
+    Powers { degree: u64 = 2 }
+    /// Numbers: add the product with another column of numbers. `effects` credits it to the first one.
+    Times { other: str }
+    /// Numbers: fill a gap with the median of the rows that have the same value in this column.
+    FillBy { other: str }
+    /// Any kind: add a column that is 1 where the cell is missing.
+    Gaps
+    /// Texts: the mean target of the rows with the same text, instead of a column per text. `weight` is how many
+    /// rows of the overall mean are mixed in, which keeps rare texts modest. While training, each row gets the mean
+    /// of other rows only, so its own answer does not leak in.
+    Target { weight: f64 = 10.0, folds: u64 = 5, seed: u64 = 0 }
+    /// Texts: how common the text is.
+    Frequency
+    /// Texts: their place in this list, from low to high. Others count as missing.
+    Order(Vec<str>)
+    /// Texts: one column per common word, weighed by how rare it is (TF-IDF). A word must be in `least` rows.
+    Words { most: u64 = 500, least: u64 = 2 }
+    /// Texts: words share this many columns, whatever they are. Needs no list of words.
+    Hashed { slots: u64 = 256 }
+}
+
+/// A change to a number, with what it needs to know.
+@derive(std.Json) priv enum Move {
+    Log
+    Bend { power: f64 }
+    Clip { low: f64, high: f64 }
+    Ranks { edges: Vec<f64> }
+    Power { to: u64 }
+}
+
+/// Where the number of a rule comes from.
+@derive(std.Json) priv enum Source {
+    /// The cell itself: a number, or a column of 0 and 1 for each of `values`.
+    Cell
+    Times { other: str, fill: f64 }
+    /// 1 where the cell is missing.
+    Gone
+    /// The place of the cell in `values`.
+    Place
+    /// A number for each of `values`, for a missing cell, and for any other.
+    Rates { rates: Vec<f64>, gap: f64, other: f64 }
+    /// How often each word of `values` is there, times its weight.
+    Words { weights: Vec<f64> }
+    Hashed { slots: u64 }
+}
+
+/// What to fill the gaps of a column with, by the values of another column.
+@derive(std.Json) priv struct FillsBy { other: str, values: Vec<str>, fills: Vec<f64> }
+
+/// The bend of Yeo and Johnson.
+priv fn bent(x: f64, power: f64) -> f64 {
+    if x >= 0.0 {
+        if std.f64.abs(power) < 1e-12 { std.f64.log1p(x) } else { std.f64.expm1(power * std.f64.log1p(x)) / power }
+    } else {
+        let p = 2.0 - power
+        if std.f64.abs(p) < 1e-12 { -std.f64.log1p(-x) } else { -std.f64.expm1(p * std.f64.log1p(-x)) / p }
+    }
+}
+
+/// How well a bell curve fits the bent numbers: the logarithm of how likely it makes them.
+priv fn bend_fit(v: [f64], lengths: f64, power: f64) -> f64 {
+    let value = (power - 1.0) * lengths - v.len().to_f64() * std.f64.ln(spread([bent(x, power) for x in v]))
+    if std.f64.is_finite(value) { value } else { -std.f64.INFINITY }
+}
+
+/// The power under which the bent numbers look most like a bell curve.
+priv fn best_bend(v: [f64]) -> f64 {
+    let lengths: f64 = 0.0
+    for x in v { lengths += if x >= 0.0 { std.f64.log1p(x) } else { -std.f64.log1p(-x) } }
+    // The fit has one top. Each step keeps the part of the range that holds it, by the golden section.
+    let part = 0.6180339887498949
+    let (low, high): (f64, f64) = (-8.0, 8.0)
+    let (a, b) = (high - part * (high - low), low + part * (high - low))
+    let (fa, fb) = (bend_fit(v, lengths, a), bend_fit(v, lengths, b))
+    for _ in 0..80u64 {
+        if fa >= fb {
+            high = b
+            b = a
+            fb = fa
+            a = high - part * (high - low)
+            fa = bend_fit(v, lengths, a)
+        } else {
+            low = a
+            a = b
+            fa = fb
+            b = low + part * (high - low)
+            fb = bend_fit(v, lengths, b)
+        }
+    }
+    (low + high) / 2.0
+}
+
+/// The number below which this share of a bell curve lies. By halving, then by Newton's steps.
+priv fn bell_place(share: f64) -> f64 {
+    if share == 0.5 { return 0.0 }
+    let small = std.f64.min(share, 1.0 - share)
+    let (low, high): (f64, f64) = (-40.0, 0.0)
+    for _ in 0..60u64 {
+        let middle = (low + high) / 2.0
+        if normal_beyond(middle) / 2.0 > small { high = middle } else { low = middle }
+    }
+    let z = (low + high) / 2.0
+    if share < 0.5 { z } else { -z }
+}
+
+/// The share of the training rows below `x`, between the kept edges on a straight line. Equal edges count half.
+priv fn share_below(edges: [f64], x: f64) -> f64 {
+    let last = (edges.len() - 1).to_f64()
+    let from = std.slice.partition_point(edges, |e: f64| -> bool { e < x })
+    let to = std.slice.partition_point(edges, |e: f64| -> bool { e <= x })
+    if to > from { return (from + to - 1).to_f64() / 2.0 / last }
+    if from == 0 { return 0.0 }
+    if from == edges.len() { return 1.0 }
+    ((from - 1).to_f64() + (x - edges[from - 1]) / (edges[from] - edges[from - 1])) / last
+}
+
+priv fn moved(m: Move, x: f64) -> f64 {
+    match m {
+        .Log => if x >= 0.0 { std.f64.log1p(x) } else { -std.f64.log1p(-x) }
+        .Bend { power } => bent(x, power)
+        .Clip { low, high } => std.f64.clamp(x, low, high)
+        .Ranks { edges } => bell_place(std.f64.clamp(share_below(edges, x), 1e-7, 1.0 - 1e-7))
+        .Power { to } => {
+            let y = x
+            for _ in 1..to { y *= x }
+            y
+        }
+    }
+}
+
+/// The words of a text in small letters: runs of at least two letters or digits.
+priv fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let length: u64 = 0
+    for c in std.text.lower(text).chars() {
+        if std.text.is_alphanumeric(c) || c == '_' {
+            word.push_char(c)
+            length += 1
+            continue
+        }
+        if length > 1 { out.push(word.clone()) }
+        word = ""
+        length = 0
+    }
+    if length > 1 { out.push(move word) }
+    out
+}
+
+/// The most common words that enough texts have, in the order of the alphabet, and their weights.
+priv fn learn_words(cells: Data, most: u64, least: u64) -> (Vec<str>, Vec<f64>) {
+    let places = Map.new<str, u64>()
+    let words: Vec<str> = []
+    // How often each word is there, in how many texts, and the last text that had it.
+    let (times, texts, seen): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    for r in 0..cells.len() {
+        for w in words_of(cells.at(r).text()) {
+            let k = places.lookup(w) ?? words.len()
+            if k == words.len() {
+                places.insert(w.clone(), k)
+                words.push(w.clone())
+                times.push(0)
+                texts.push(0)
+                seen.push(0)
+            }
+            times[k] += 1
+            if seen[k] != r + 1 {
+                seen[k] = r + 1
+                texts[k] += 1
+            }
+        }
+    }
+    let kept = [k for k in 0..words.len() if texts[k] >= least]
+    kept.sort_by { a, b => if times[a] != times[b] { if times[a] > times[b] { .Less } else { .Greater } } else { std.text.cmp(words[a], words[b]) } }
+    kept.truncate(most)
+    kept.sort_by { a, b => std.text.cmp(words[a], words[b]) }
+    let n = cells.len().to_f64()
+    ([words[k].clone() for k in kept], [std.f64.ln((1.0 + n) / (1.0 + texts[k].to_f64())) + 1.0 for k in kept])
+}
+
+/// Puts the words of each text into `width` columns from `at` on, in rows of length 1.
+priv fn put_words(d: Data, rule: Rule, width: u64, at: u64, mut data: Vec<f64>) {
+    let index = Map.new<str, u64>()
+    for k in 0..rule.values.len() { index.insert(rule.values[k].clone(), k) }
+    for r in 0..d.len() {
+        if d.is_missing(r) { continue }
+        let line = data.slice_mut(r * width + at, r * width + at + rule_width(rule))
+        for w in words_of(d.at(r).text()) {
+            match rule.source {
+                .Words { weights } => if index.lookup(w) is .Some(k) { line[k] += weights[k] }
+                .Hashed { slots } => line[std.hash.xxh64(std.bytes.of_str(w), 0) % slots] += 1.0
+                _ => {}
+            }
+        }
+        let size: f64 = 0.0
+        for x in line { size += x * x }
+        if size > 0.0 { for x in mut line { x /= std.f64.sqrt(size) } }
+    }
+}
+
+/// The mean of `y` for each group of rows, with `weight` rows of the overall mean mixed in, and that overall mean.
+/// Rows of the part `without` do not count. A group without rows gets the overall mean.
+priv fn blended(of_row: [u64], groups: u64, y: [f64], weight: f64, part: [u64], without: u64) -> (Vec<f64>, f64) {
+    let (sums, counts): (Vec<f64>, Vec<f64>) = (Vec.filled(groups, 0.0), Vec.filled(groups, 0.0))
+    let (total, n): (f64, f64) = (0.0, 0.0)
+    for r in 0..y.len() {
+        if part[r] == without { continue }
+        sums[of_row[r]] += y[r]
+        counts[of_row[r]] += 1.0
+        total += y[r]
+        n += 1.0
+    }
+    let middle = total / n
+    ([if counts[k] == 0.0 { middle } else { (sums[k] + weight * middle) / (counts[k] + weight) } for k in 0..groups], middle)
+}
+
+/// The steps for one column, in their order.
+priv fn steps_for(steps: [(str, Step)], name: str) -> Vec<u64> { [i for i in 0..steps.len() if steps[i].0 == name] }
+
+/// A rule for numbers, once the source is known: learns the moves and then the scale.
+priv fn finish_rule(mut rule: Rule, move v: Vec<f64>, moves: [Move], scale: Scale) fails { Error } {
+    for m in moves {
+        // A move that has to learn does so from what the ones before it left.
+        let known: Move = match m {
+            .Bend { .. } => .Bend { power: best_bend(v) }
+            .Clip { low, high } => .Clip { low: quantile(v, low), high: quantile(v, high) }
+            .Ranks { edges } => .Ranks { edges: edges_of(v, edges.len()) }
+            _ => m.clone()
+        }
+        for x in mut v { x = moved(known, x) }
+        rule.moves.push(move known)
+    }
+    let (shift, width) = match scale {
+        .Standard => (mean(v), spread(v))
+        .Range => {
+            let least = quantile(v, 0.0)
+            (least, quantile(v, 1.0) - least)
+        }
+        .Keep => (0.0f64, 1.0f64)
+    }
+    set_scale(mut rule, shift, width)?
+}
+
+/// `points` numbers at even places among the sorted ones, from the lowest to the highest.
+priv fn edges_of(v: [f64], points: u64) -> Vec<f64> {
+    let s = sorted(v)
+    let n = std.num.max(std.num.min(points, s.len()), 2)
+    let out: Vec<f64> = []
+    for i in 0..n {
+        // The first number that this share of all numbers does not pass, or the middle of two if it falls between them.
+        let (whole, rest) = (s.len() * i / (n - 1), s.len() * i % (n - 1))
+        let at = std.num.min(whole, s.len() - 1)
+        out.push(if rest == 0 && whole > 0 && whole < s.len() { s[at - 1] + (s[at] - s[at - 1]) / 2.0 } else { s[at] })
+    }
+    out
+}
+
+priv fn set_scale(mut rule: Rule, shift: f64, width: f64) fails { Error } {
+    // Numbers too large to square are refused.
+    if !std.f64.is_finite(shift) || !std.f64.is_finite(width) { fail .BadOption { name: "scale" } }
+    rule.shift = shift
+    // A spread that rounding alone explains is none: dividing by it would blow up every new value.
+    rule.scale = if width > 1e-15 * std.f64.abs(shift) { width } else { 1.0 }
+}
+
+/// The rules for a column that has steps. `goal` is what the model is to learn, for `Target`.
+priv fn learn_steps(t: Table, name: str, scale: Scale, steps: [(str, Step)], goal: Goal) -> Vec<Rule> fails { Error } {
+    let d = t.data(name)?
+    let out: Vec<Rule> = []
+    let moves: Vec<Move> = []
+    let base = Rule { name: name.clone(), is_number: d is .Numbers(_), fill: 0.0, shift: 0.0, scale: 1.0, values: [] }
+    let (is_robust, has_base) = (false, true)
+    let degree: u64 = 1
+    let v: Vec<f64> = []
+    let extra: Vec<Rule> = []
+    for i in steps_for(steps, name) {
+        let step = steps[i].1
+        // Texts cannot be moved, and what counts texts leaves no column of its own to scale.
+        let needs_numbers = match step { .Robust | .Bend | .Log | .Ranks { .. } | .Clip { .. } | .Powers { .. } | .Times { .. } | .FillBy { .. } => true, _ => false }
+        if needs_numbers && !(d is .Numbers(_)) { fail .WrongKind { name: name.clone(), needed: "number" } }
+        if !needs_numbers && !(step is .Gaps) && (!(base.source is .Cell) || !moves.is_empty()) { fail .BadOption { name: "steps" } }
+        match step {
+            .Robust => is_robust = true
+            .Bend => moves.push(.Bend { power: 1.0 })
+            .Log => moves.push(.Log)
+            .Ranks { points } => {
+                if points < 2 || points > 100000 { fail .BadOption { name: "points" } }
+                moves.push(.Ranks { edges: Vec.filled(points, 0.0) })
+            }
+            .Clip { low, high } => {
+                if !(low >= 0.0 && low < high && high <= 1.0) { fail .BadOption { name: "low" } }
+                moves.push(.Clip { low, high })
+            }
+            .Powers { degree: to } => {
+                if to < 2 || to > 9 { fail .BadOption { name: "degree" } }
+                degree = to
+            }
+            .Times { other } => {
+                let b = needed_numbers(t.data(other)?, other)?
+                let fill = median(finite_only(b))
+                if fill != fill { fail .Empty }
+                extra.push(Rule { name: name.clone(), is_number: true, fill: 0.0, shift: 0.0, scale: 1.0, values: [], label: "$name*$other", source: .Times { other: other.clone(), fill } })
+            }
+            .FillBy { other } => {
+                let g = group_cells(t.data(other)?)
+                let own = needed_numbers(d, name)?
+                let (values, fills): (Vec<str>, Vec<f64>) = ([], [])
+                let known = Set.new<str>()
+                for rows in lists_of(g) {
+                    let text = plain(t.data(other)?.at(rows[0]))
+                    let m = median(finite_only([own[r] for r in rows]))
+                    // Texts that say the same, such as 1.5 and 1.50, keep the first one's fill.
+                    if t.data(other)?.is_missing(rows[0]) || m != m || !known.insert(text.clone()) { continue }
+                    values.push(move text)
+                    fills.push(m)
+                }
+                base.fills = .Some(FillsBy { other: other.clone(), values, fills })
+            }
+            .Gaps => extra.push(Rule { name: name.clone(), is_number: false, fill: 0.0, shift: 0.0, scale: 1.0, values: [], label: "$name missing", source: .Gone })
+            .Target { weight, folds, .. } => {
+                if !(weight >= 0.0 && std.f64.is_finite(weight)) { fail .BadOption { name: "weight" } }
+                if folds < 2 || folds > t.rows { fail .BadOption { name: "folds" } }
+                has_base = false
+                let g = group_cells(d)
+                let values = plain_values(d)
+                for k in 0..target_columns(goal) {
+                    let (rates, middle) = blended(places_in(d, g, values), values.len() + 1, target_of(goal, k), weight, Vec.filled<u64>(t.rows, 0), 1)
+                    let gap = rates[values.len()]
+                    rates.truncate(values.len())
+                    let rule = Rule { name: name.clone(), is_number: false, fill: 0.0, shift: 0.0, scale: 1.0, values: values.clone(), label: if target_columns(goal) == 1 { "$name target" } else { "$name target ${k + 1}" }, source: .Rates { rates, gap, other: middle } }
+                    finish_rule(mut rule, raw_numbers(rule, t)?, [], scale)?
+                    out.push(move rule)
+                }
+                base.source = .Gone
+            }
+            .Frequency => {
+                let values = plain_values(d)
+                let (at, n) = (places_in(d, group_cells(d), values), t.rows.to_f64())
+                let shares: Vec<f64> = Vec.filled(values.len() + 1, 0.0)
+                for k in at { shares[k] += 1.0 / n }
+                let gap = shares[values.len()]
+                shares.truncate(values.len())
+                base = Rule { values, label: "$name share", source: .Rates { rates: shares, gap, other: 0.0 }, is_number: false, ..base }
+            }
+            .Order(values) => {
+                let list = [plain(.Text(x.clone())) for x in values]
+                if list.is_empty() || !are_unique(list) { fail .BadOption { name: "steps" } }
+                base = Rule { values: list, label: "$name place", source: .Place, is_number: false, ..base }
+            }
+            .Words { most, least } => {
+                if most == 0 || least == 0 { fail .BadOption { name: "most" } }
+                let (values, weights) = learn_words(d, most, least)
+                if values.is_empty() { fail .Empty }
+                has_base = false
+                out.push(Rule { values, source: .Words { weights }, is_number: false, ..base.clone() })
+                base.source = .Gone
+            }
+            .Hashed { slots } => {
+                if slots == 0 || slots > 1 << 20 { fail .BadOption { name: "slots" } }
+                has_base = false
+                out.push(Rule { source: .Hashed { slots }, is_number: false, ..base.clone() })
+                base.source = .Gone
+            }
+        }
+    }
+    if has_base && !base.is_number && base.source is .Cell {
+        let values = plain_values(d)
+        if values.is_empty() { fail .Empty }
+        out.push(Rule { values, ..base.clone() })
+    } else if has_base {
+        // A column without a single number teaches nothing.
+        let found = raw_numbers(base, t)?
+        base.fill = median(finite_only(found))
+        if base.fill != base.fill { fail .Empty }
+        for r in 0..found.len() { if std.f64.is_infinite(found[r]) { fail .NonFinite { row: r } } }
+        v = filled_numbers(base, t, move found)?
+        for k in 1..degree + 1 {
+            let rule = base.clone()
+            let all = moves.clone()
+            if k > 1 {
+                rule.label = "$name^$k"
+                all.push(.Power { to: k })
+            }
+            finish_rule(mut rule, v.clone(), all, scale)?
+            if is_robust {
+                let own = v.clone()
+                for m in rule.moves { for x in mut own { x = moved(m, x) } }
+                set_scale(mut rule, median(own), quantile(own, 0.75) - quantile(own, 0.25))?
+            }
+            out.push(move rule)
+        }
+    }
+    for e in extra {
+        let rule = e.clone()
+        if e.source is .Times { .. } {
+            rule.fill = median(finite_only(needed_numbers(d, name)?))
+            finish_rule(mut rule, raw_numbers(rule, t)?, [], scale)?
+        }
+        out.push(move rule)
+    }
+    out
+}
+
+/// The place of each cell in `values`, or one past the last for a missing one. Texts that are not there count as missing.
+priv fn places_in(d: Data, g: Groups, values: [str]) -> Vec<u64> {
+    let index = Map.new<str, u64>()
+    for k in 0..values.len() { index.insert(values[k].clone(), k) }
+    let places = [if d.is_missing(r) { values.len() } else { index.lookup(plain(d.at(r))) ?? values.len() } for r in g.first]
+    [places[k] for k in g.of_row]
+}
+
+/// How many numbers `Target` makes: one for amounts and for two classes, else one per class.
+priv fn target_columns(goal: Goal) -> u64 { if goal.classes <= 2 { 1 } else { goal.classes } }
+
+/// What the mean is taken of: the amount, or 1 for the class in question.
+priv fn target_of(goal: Goal, k: u64) -> Vec<f64> {
+    if goal.classes == 0 { return goal.y.clone() }
+    let class = if goal.classes == 2 { 1.0 } else { k.to_f64() }
+    [if y == class { 1.0 } else { 0.0 } for y in goal.y]
+}
+
+/// The numbers of a rule that has one per row, before gaps are filled.
+priv fn raw_numbers(rule: Rule, t: Table) -> Vec<f64> fails { Error } {
+    let d = t.data(rule.name)?
+    match rule.source {
+        .Cell => if d is .Numbers(x) { x.clone() } else if d.missing() == t.rows { Vec.filled(t.rows, std.f64.NAN) } else { fail .WrongKind { name: rule.name.clone(), needed: "number" } }
+        .Gone => [if d.is_missing(r) { 1.0 } else { 0.0 } for r in 0..t.rows]
+        .Times { other, fill } => {
+            let a = needed_numbers(d, rule.name)?
+            let b = needed_numbers(t.data(other)?, other)?
+            [(if a[r] != a[r] { rule.fill } else { a[r] }) * (if b[r] != b[r] { fill } else { b[r] }) for r in 0..t.rows]
+        }
+        .Place => {
+            let at = places_in(d, group_cells(d), rule.values)
+            [if k == rule.values.len() { std.f64.NAN } else { k.to_f64() } for k in at]
+        }
+        .Rates { rates, gap, other } => {
+            let at = places_in(d, group_cells(d), rule.values)
+            [if at[r] < rates.len() { rates[at[r]] } else if d.is_missing(r) { gap } else { other } for r in 0..t.rows]
+        }
+        .Words { .. } | .Hashed { .. } => fail .WrongKind { name: rule.name.clone(), needed: "number" }
+    }
+}
+
+/// Without gaps: from the other column's value where that is known, else with the one fill.
+priv fn filled_numbers(rule: Rule, t: Table, move v: Vec<f64>) -> Vec<f64> fails { Error } {
+    if rule.fills is .Some(f) {
+        let d = t.data(f.other)?
+        let at = places_in(d, group_cells(d), f.values)
+        for r in 0..v.len() { if v[r] != v[r] && at[r] < f.fills.len() { v[r] = f.fills[at[r]] } }
+    }
+    for x in mut v { if x != x { x = rule.fill } }
+    v
+}
+
+/// Replaces what `Target` made of the training rows: each gets what the rows of the other parts say, so that no row
+/// sees its own answer.
+priv fn hide_targets(t: Table, recipe: Recipe, steps: [(str, Step)], goal: Goal, mut x: Matrix) fails { Error } {
+    let at: u64 = 0
+    for i in 0..recipe.rules.len() {
+        let rule = recipe.rules[i]
+        let start = at
+        at += rule_width(rule)
+        if !(rule.source is .Rates { .. }) { continue }
+        // The how-manieth rule of this column tells the class.
+        let k: u64 = 0
+        for q in 0..i { if recipe.rules[q].name == rule.name { k += 1 } }
+        for s in steps_for(steps, rule.name) {
+            if steps[s].1 is .Target { weight, folds, seed } {
+                let d = t.data(rule.name)?
+                let places = places_in(d, group_cells(d), rule.values)
+                let order = shuffled(t.rows, seed)
+                let part: Vec<u64> = Vec.filled(t.rows, 0)
+                for q in 0..t.rows { part[order[q]] = q % folds }
+                let y = target_of(goal, k)
+                for f in 0..folds {
+                    let (rates, _) = blended(places, rule.values.len() + 1, y, weight, part, f)
+                    for r in 0..t.rows { if part[r] == f { x.data[r * x.cols + start] = (rates[places[r]] - rule.shift) / rule.scale } }
+                }
+            }
+        }
+    }
+}
+
+/// Whether what came from a file could have been learned.
+priv fn is_sound_rule(r: Rule) -> bool {
+    if !std.f64.is_finite(r.fill) || !std.f64.is_finite(r.shift) || !std.f64.is_finite(r.scale) || r.scale == 0.0 { return false }
+    let is_alone = r.values.is_empty()
+    let is_right = match r.source {
+        .Cell => r.is_number == is_alone
+        .Times { fill, .. } => r.is_number && is_alone && std.f64.is_finite(fill)
+        .Gone => !r.is_number && is_alone
+        .Place => !r.is_number && !is_alone
+        .Rates { rates, gap, other } => !r.is_number && rates.len() == r.values.len() && are_finite(rates) && std.f64.is_finite(gap) && std.f64.is_finite(other)
+        .Words { weights } => !r.is_number && !is_alone && weights.len() == r.values.len() && are_finite(weights)
+        .Hashed { slots } => !r.is_number && is_alone && slots > 0 && slots <= 1 << 20
+    }
+    if !is_right || !are_unique(r.values) { return false }
+    // A value that `plain` would change could never be found again. Words are kept as they are.
+    if !(r.source is .Words { .. }) { for v in r.values { if plain(.Text(v.clone())) != v { return false } } }
+    if r.fills is .Some(f) { if !are_finite(f.fills) || f.values.len() != f.fills.len() || !are_unique(f.values) { return false } }
+    for m in r.moves {
+        let is_known = match m {
+            .Log => true
+            .Bend { power } => std.f64.abs(power) <= 8.0
+            .Clip { low, high } => std.f64.is_finite(low) && std.f64.is_finite(high) && low <= high
+            .Ranks { edges } => edges.len() > 1 && are_finite(edges) && are_rising(edges)
+            .Power { to } => to > 1 && to < 10
+        }
+        if !is_known { return false }
+    }
+    true
+}
+
+priv fn are_rising(v: [f64]) -> bool {
+    for i in 1..v.len() { if v[i] < v[i - 1] { return false } }
+    true
+}

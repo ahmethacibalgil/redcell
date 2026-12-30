@@ -1,0 +1,118 @@
+namespace redcell
+
+/// Every step at once, on columns with gaps.
+priv fn many_steps() -> Vec<(str, Step)> {
+    [
+        ("size", .FillBy { other: "town" }), ("size", .Clip {}), ("size", .Log), ("size", .Powers {}), ("size", .Times { other: "age" }), ("size", .Gaps)
+        ("age", .Bend), ("age", .Robust), ("sea", .Ranks { points: 20 })
+        ("town", .Target { folds: 3 }), ("grade", .Order(["low", "middle", "high"])), ("agent", .Frequency)
+        ("note", .Words { least: 1 }), ("tags", .Hashed { slots: 8 })
+    ]
+}
+
+priv fn homes_with_gaps(rows: u64, seed: u64) -> Table {
+    let state = seed
+    let out = "size,age,sea,town,grade,agent,note,tags,price,sold\n"
+    for r in 0..rows {
+        let size = 40 + below(mut state, 200)
+        let towns = ["Oba", "Side", "Kestel", ""]
+        let grades = ["low", "middle", "high", "", "odd"]
+        out.push("${if r % 7 == 3 { "" } else { "$size" }},${if r % 5 == 1 { "" } else { "${below(mut state, 40)}" }},${below(mut state, 5000)}.5,${towns[below(mut state, 4)]},${grades[below(mut state, 5)]},agent ${below(mut state, 6)},")
+        out.push("${["sea view", "Quiet street", "", "new sea front"][below(mut state, 4)]},${["pool gym", "gym", ""][below(mut state, 3)]},${size * 1000 + below(mut state, 9000)},${if size > 130 { "yes" } else { "no" }}\n")
+    }
+    parse_csv(std.bytes.of_str(out), CsvReader {}) ?? Table.new()
+}
+
+test "a model with every step answers, saves and opens" {
+    let (t, unseen) = (homes_with_gaps(200, 1), homes_with_gaps(50, 2))
+    unseen = unseen.replace("town", .Text("Oba"), .Text("A new town"))?
+    let odd = ""
+    for target in ["price", "sold"] {
+        let learners: Vec<Learner> = if target == "price" { [.Line {}, .Boost { rounds: 40 }] } else { [.Logistic {}, .Forest { trees: 5 }, .Neighbors {}] }
+        for learner in learners {
+            let features: Vec<str> = ["size", "age", "sea", "town", "grade", "agent", "note", "tags"]
+            let m = train(t, Training { target: target.clone(), learner, features: features.clone(), steps: many_steps() })?
+            if m.score(unseen)? < 0.6 { odd.push("$target ") }
+            let text = m.save()
+            let back = open_model(text)?
+            if back.save() != text || back.raw(unseen)? != m.raw(unseen)? || !text.starts_with("{\"redcell\":2,") { odd.push("opened $target ") }
+            if m.recipe.names().len() != m.recipe.width() || !are_unique(m.recipe.names()) || features_of(m.recipe) != features { odd.push("names ") }
+        }
+    }
+    assert odd == ""
+}
+
+test "what pushed the answer still adds up" {
+    let t = homes_with_gaps(120, 3)
+    let m = train(t, Training { target: "price", learner: .Line {}, features: ["size", "age", "town", "note"], steps: [("size", .Powers {}), ("size", .Times { other: "age" }), ("town", .Target {}), ("note", .Words {})] })?
+    let pushes_of = m.amount_effects(t)?
+    let said = m.raw(t)?
+    let start = std.f64.NAN
+    let worst: f64 = 0.0
+    for r in 0..t.rows {
+        let total: f64 = 0.0
+        for k in 0..4u64 { total += pushes_of[r * 4 + k] }
+        if start != start { start = said.at(r, 0) - total }
+        worst = std.f64.max(worst, std.f64.abs(said.at(r, 0) - total - start))
+    }
+    assert pushes_of.len() == t.rows * 4 && worst < 1e-6
+}
+
+test "no row sees its own answer" {
+    // Every text is there twice and the answers are drawn by chance, so there is nothing to learn. The plain mean per
+    // text would hold half of each answer and look like knowledge.
+    let state: u64 = 5
+    let n: u64 = 600
+    let t = Table.new()
+    t.put("id", .Texts([.Some("id ${i / 2}") for i in 0..n]))?
+    t.put("y", .Numbers([below(mut state, 1000).to_f64() for _ in 0..n]))?
+    let steps: Vec<(str, Step)> = [("id", .Target { weight: 1.0, folds: 10 })]
+    let goal = Goal { classes: 0, y: t.numbers("y")? }
+    let recipe = learn_recipe(t, ["id"], .Standard, steps, goal)?
+    let open_way = recipe.apply(t)?
+    let hidden = open_way.clone()
+    hide_targets(t, recipe, steps, goal, mut hidden)?
+    assert correlation(open_way.data, goal.y)? > 0.5 && std.f64.abs(correlation(hidden.data, goal.y)?) < 0.15
+    // The rows of a part are told what the others say, worked out here by hand for the first row.
+    let order = shuffled(n, 0)
+    let part: Vec<u64> = Vec.filled(n, 0)
+    for q in 0..n { part[order[q]] = q % 10 }
+    let others = [goal.y[r] for r in 0..n if part[r] != part[0]]
+    let twin = if part[1] == part[0] { mean(others) } else { (goal.y[1] + mean(others)) / 2.0 }
+    assert std.f64.abs(hidden.data[0] * recipe.rules[0].scale + recipe.rules[0].shift - twin) < 1e-9
+}
+
+test "steps that make no sense are refused" {
+    let t = homes_with_gaps(60, 4)
+    let odd = ""
+    let cases: Vec<(str, Step)> = [
+        ("town", .Log), ("town", .Robust), ("nope", .Log), ("size", .Times { other: "town" }), ("size", .Times { other: "nope" }), ("size", .Clip { low: 0.9, high: 0.1 }), ("size", .Powers { degree: 1 })
+        ("size", .Ranks { points: 1 }), ("town", .Target { folds: 1 }), ("town", .Target { weight: -1.0 }), ("town", .Order([])), ("town", .Order(["a", "a"])), ("note", .Words { least: 1000 }), ("note", .Hashed { slots: 0 })
+    ]
+    for i in 0..cases.len() { if (try train(t, Training { target: "price", learner: .Line {}, features: ["size", "town", "note"], steps: [cases[i].clone()] })).is_ok() { odd.push("$i ") } }
+    // Two ways to replace the same texts.
+    if (try train(t, Training { target: "price", learner: .Line {}, features: ["town"], steps: [("town", .Frequency), ("town", .Target {})] })).is_ok() { odd.push("twice ") }
+    assert odd == ""
+}
+
+test "a changed model with steps never traps" (seed: u64, mut tape: std.Tape) {
+    let t = homes_with_gaps(30, 6)
+    let m = train(t, Training { target: "price", learner: .Line {}, features: ["size", "age", "sea", "town", "grade", "note", "tags"], steps: [
+        ("size", .FillBy { other: "town" }), ("size", .Clip {}), ("age", .Bend), ("sea", .Ranks { points: 4 }), ("sea", .Powers {}), ("town", .Target {}), ("grade", .Order(["low", "high"])), ("note", .Words { least: 1 }), ("tags", .Hashed { slots: 3 })
+    ] })?
+    let bytes: Vec<u8> = []
+    bytes.append_copy(std.bytes.of_str(m.save()))
+    for _ in 0..1 + tape.pick(3) { bytes[tape.pick(bytes.len())] = ("0123456789{}[]:,\"-.e".byte(tape.pick(20))) }
+    let opened = (try open_model(std.bytes.to_str(bytes) ?? "")).ok()
+    if opened is .Some(changed) { let _ = try changed.predict(t) }
+    assert (try open_model(m.save())).is_ok()
+}
+
+test "a gap is filled from the rows most like it" {
+    let t = parse_csv(std.bytes.of_str("size,town,price,kind\n10,Oba,100,a\n11,Oba,,\n12,Oba,120,a\n90,Side,900,b\n91,Side,,\n95,Side,1000,c\n96,Side,1100,c\n"), CsvReader {})?
+    let numbers = t.fill_near("price", ["size", "town"], 2)?
+    assert numbers.numbers("price")? == [100.0, 110.0, 120.0, 900.0, 950.0, 1000.0, 1100.0]
+    let texts = t.fill_near("kind", ["size", "town"], 3)?
+    assert texts.cell("kind", 1)? == .Text("a") && texts.cell("kind", 4)? == .Text("c")
+    assert (try t.fill_near("price", ["price"], 2)).is_err() && (try t.fill_near("price", ["size"], 6)).is_err() && (try t.fill_near("price", ["size"], 0)).is_err()
+}

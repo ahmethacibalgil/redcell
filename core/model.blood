@@ -24,6 +24,8 @@ pub struct Training {
     pub features: Vec<str> = []
     pub scale: Scale = .Standard
     pub is_class: bool = false
+    /// Further preparation of single columns, such as `[("town", .Target {}), ("price", .Log)]`.
+    pub steps: Vec<(str, Step)> = []
 }
 
 @derive(std.Json) priv enum Fitted {
@@ -68,9 +70,10 @@ priv fn started(t: Table, o: Training) -> Start fails { Error } {
         y = known.numbers(o.target)?
         for r in 0..y.len() { if !fits(y[r]) { fail .NonFinite { row: r } } }
     }
-    let recipe = Recipe.learn(known, features, o.scale)?
-    let x = recipe.apply(known)?
     let goal = Goal { classes: classes.len(), y }
+    let recipe = learn_recipe(known, features, o.scale, o.steps, goal)?
+    let x = recipe.apply(known)?
+    hide_targets(known, recipe, o.steps, goal, mut x)?
     Start { classes, recipe, x, goal }
 }
 
@@ -224,7 +227,7 @@ pub fn Model.amount_effects(m: Model, t: Table) -> Vec<f64> fails { Error } {
 priv fn pushes(m: Model, t: Table, k: u64) -> Vec<f64> fails { Error } {
     let x = m.recipe.apply(t)?
     let from = origins(m.recipe)
-    let width = m.recipe.rules.len()
+    let width = features_of(m.recipe).len()
     let out: Vec<f64> = Vec.filled(x.rows * width, 0.0)
     // Two classes share one output, which speaks for the second.
     let (line, sign): (u64, f64) = if m.classes.len() > 2 { (k, 1.0) } else { (0, if m.classes.is_empty() || k == 1 { 1.0 } else { -1.0 }) }
@@ -250,7 +253,13 @@ priv fn add_steps(t: Tree, x: [f64], k: u64, part: f64, from: [u64], start: u64,
     }
 }
 
-const FORMAT: u64 = 1
+/// A model with steps gets the second number, as versions before 0.2 would leave the steps out without a word.
+const FORMAT: u64 = 2
+
+priv fn format_of(m: Model) -> u64 {
+    for r in m.recipe.rules { if !(r.source is .Cell) || r.fills.is_some() || !r.moves.is_empty() { return 2 } }
+    1
+}
 
 /// How to open a saved model.
 @derive(Copy) pub struct ModelReader {
@@ -263,7 +272,7 @@ const FORMAT: u64 = 1
 
 /// The whole model as JSON. It holds only numbers and names, so opening one runs no code.
 /// `Neighbors` models hold their training rows. Do not share one if those are private.
-pub fn Model.save(m: Model) -> str { std.json.encode(Saved { redcell: FORMAT, model: m.clone() }) }
+pub fn Model.save(m: Model) -> str { std.json.encode(Saved { redcell: format_of(m), model: m.clone() }) }
 
 /// Refuses a file that `save` could not have written. Whatever it accepts can answer without a trap or an
 /// endless loop, though numbers made up by hand can still add up to a `NonFinite` error.
@@ -274,7 +283,7 @@ pub fn open_model_with(text: str, o: ModelReader) -> Model fails { Error } {
     if text.len() > o.max_bytes { fail .TooLarge { most: o.max_bytes } }
     let saved = std.json.decode<Saved>(text) catch { _ => fail .BadModel }
     let m = saved.model.clone()
-    if saved.redcell != FORMAT || !is_sound(m) { fail .BadModel }
+    if saved.redcell == 0 || saved.redcell > FORMAT || saved.redcell < format_of(m) || !is_sound(m) { fail .BadModel }
     m
 }
 
@@ -299,15 +308,10 @@ pub fn read_model_with(path: str, o: ModelReader) -> Model needs { std.sys.Fs } 
 
 priv fn is_sound(m: Model) -> bool {
     if m.classes.len() == 1 || m.recipe.rules.is_empty() { return false }
-    if !are_unique(m.classes) || !are_unique([r.name.clone() for r in m.recipe.rules]) { return false }
+    if !are_unique(m.classes) || !are_unique(["${r.name}\n${r.label}" for r in m.recipe.rules]) { return false }
     // A name that `plain` would change could never be found again.
     for c in m.classes { if plain(.Text(c.clone())) != c { return false } }
-    for r in m.recipe.rules {
-        for v in r.values { if plain(.Text(v.clone())) != v { return false } }
-        if !are_unique(r.values) || (!r.is_number && r.values.is_empty()) { return false }
-        if !std.f64.is_finite(r.fill) || !std.f64.is_finite(r.shift) || !std.f64.is_finite(r.scale) || r.scale == 0.0 { return false }
-        if r.is_number && !r.values.is_empty() { return false }
-    }
+    for r in m.recipe.rules { if !is_sound_rule(r) { return false } }
     let width = m.recipe.width()
     let answers = std.num.max(m.classes.len(), 1)
     match m.fitted {

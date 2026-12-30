@@ -5,6 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Bef
 ## [Unreleased]
 
 ### Added
+- Windows: `rolling`, `running`, `smooth`, `lag`, `lead`, `change`, `growth`, `rank` and `group_value`, each within groups if wanted.
+- `dates`, `days_between` and `circle` make numbers out of dates and times.
+- `welch`, `mann_whitney`, `chi_square`, `anova` and `kolmogorov` tell whether groups differ, `mean_range` and `difference_range` by how much.
+- `Training.steps` prepares single columns further: target means that do not leak, shares, orders, TF-IDF and hashed words, bends, logs, ranks, clips, powers, products, robust scales and gaps. Models with steps are saved as format 2.
+- `fill_near` fills gaps from the most similar rows.
 - `write_table` and `read_table`: a table file that keeps kinds and numbers exactly and opens many times faster than CSV.
 - `read_csv_wide` and `parse_csv_wide`: reading on all cores.
 - `csv_with` and `write_csv_with`: another delimiter, and texts that cannot run as formulas.

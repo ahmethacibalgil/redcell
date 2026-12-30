@@ -2,11 +2,11 @@
 namespace redcell
 
 /// A question whose two answers lie side by side: `next` for `<= cut`, and the one after it. A leaf points to itself.
-@derive(Copy) priv struct Step { cut: f64, feature: u32, next: u32 }
+@derive(Copy) priv struct Fork { cut: f64, feature: u32, next: u32 }
 
 /// A tree for answers only.
 priv struct Path {
-    steps: Vec<Step>
+    steps: Vec<Fork>
     /// `width` numbers per step.
     values: Vec<f64>
 }
@@ -14,15 +14,15 @@ priv struct Path {
 /// Lays the tree out level by level, so that the steps near the root, which all rows share, stay close together.
 priv fn path_of(t: Tree) -> Path {
     let order: Vec<u64> = [0]
-    let steps: Vec<Step> = []
+    let steps: Vec<Fork> = []
     let values: Vec<f64> = []
     let i: u64 = 0
     while i < order.len() {
         let n = order[i]
         for v in t.nodes[n].value { values.push(v) }
-        if t.nodes[n].left == 0 { steps.push(Step { cut: std.f64.INFINITY, feature: 0, next: i.to_u32() }) }
+        if t.nodes[n].left == 0 { steps.push(Fork { cut: std.f64.INFINITY, feature: 0, next: i.to_u32() }) }
         else {
-            steps.push(Step { cut: t.nodes[n].cut, feature: t.nodes[n].feature.to_u32(), next: order.len().to_u32() })
+            steps.push(Fork { cut: t.nodes[n].cut, feature: t.nodes[n].feature.to_u32(), next: order.len().to_u32() })
             order.push(t.nodes[n].left)
             order.push(t.nodes[n].right)
         }
@@ -33,7 +33,7 @@ priv fn path_of(t: Tree) -> Path {
 
 /// The leaf of each row, all of whose numbers are finite. `rows` holds them one after the other, `cols` numbers each.
 @overflow(wrap) priv fn Path.leaves(p: Path, rows: [f64], cols: u64, mut out: [u32]) {
-    let steps: [Step] = p.steps
+    let steps: [Fork] = p.steps
     let n = out.len()
     let r: u64 = 0
     // Eight rows take turns, so that the processor can work on one while it waits for the memory of another.

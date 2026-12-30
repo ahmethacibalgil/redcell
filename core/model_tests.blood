@@ -21,7 +21,7 @@ test "a damaged model is refused" {
     let text = train(t, Training { target: "sold", learner: .Tree {} })?.save()
     assert (try open_model("")).err() is .Some(.BadModel)
     assert (try open_model("{}")).err() is .Some(.BadModel)
-    assert (try open_model(text.replace("\"redcell\":1", "\"redcell\":2"))).err() is .Some(.BadModel)
+    assert (try open_model(text.replace("\"redcell\":1", "\"redcell\":3"))).err() is .Some(.BadModel)
     // A child that points back would never end.
     assert text.contains("\"left\":1,")
     assert (try open_model(text.replace("\"left\":0,\"right\":0", "\"left\":1,\"right\":1"))).err() is .Some(.BadModel)

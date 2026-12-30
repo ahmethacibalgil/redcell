@@ -31,14 +31,36 @@ priv fn moment_of(text: str) -> Option<Moment> {
         let (a, b) = (s.byte(at), s.byte(at + 1))
         if a < '0' || a > '9' || b < '0' || b > '9' { return .None }
         parts[i] = (a - '0').to_u64() * 10 + (b - '0').to_u64()
-        if i < 2 && s.len() > at + 2 && s.byte(at + 2) != ':' {
-            // Only a zone may follow the minutes.
-            if i == 0 || (s.byte(at + 2) != 'Z' && s.byte(at + 2) != '+' && s.byte(at + 2) != '-') { return .None }
+        if i == 0 && s.len() > at + 2 && s.byte(at + 2) != ':' { return .None }
+        if i == 1 && s.len() > at + 2 && s.byte(at + 2) != ':' {
+            if !is_zone(s[at + 2..]) { return .None }
             break
+        }
+        if i == 2 {
+            let rest = at + 2
+            // A fraction needs a digit.
+            if rest < s.len() && (s.byte(rest) == '.' || s.byte(rest) == ',') {
+                rest += 1
+                let from = rest
+                while rest < s.len() && s.byte(rest) >= '0' && s.byte(rest) <= '9' { rest += 1 }
+                if rest == from { return .None }
+            }
+            if rest < s.len() && !is_zone(s[rest..]) { return .None }
         }
     }
     if parts[0] > 23 || parts[1] > 59 || parts[2] > 59 { return .None }
     .Some(Moment { year, month, day, hour: parts[0], minute: parts[1], second: parts[2] })
+}
+
+/// `Z`, `UTC`, or hours and maybe minutes such as `+03`, `-0330` or `+05:30`, with or without a space before them.
+priv fn is_zone(text: str) -> bool {
+    let s = text.trim()
+    if s == "Z" || s == "z" || s == "UTC" { return true }
+    if s.len() < 3 || (s.byte(0) != '+' && s.byte(0) != '-') { return false }
+    let has_colon = s.len() == 6 && s.byte(3) == ':'
+    if s.len() != 3 && s.len() != 5 && !has_colon { return false }
+    for i in 1..s.len() { if !(has_colon && i == 3) && (s.byte(i) < '0' || s.byte(i) > '9') { return false } }
+    true
 }
 
 /// Days since 1970-01-01, which is day 0. Counts in years that start in March, so that a leap day comes last.
@@ -78,12 +100,12 @@ priv fn Moment.part(m: Moment, p: DatePart) -> f64 {
         .Hour => m.hour
         .Minute => m.minute
         .Second => m.second
-        .Days => return m.days()
+        .Days => return days_of(m)
     }
     n.to_f64()
 }
 
-priv fn Moment.days(m: Moment) -> f64 { day_number(m.year, m.month, m.day) + (m.hour * 3600 + m.minute * 60 + m.second).to_f64() / 86400.0 }
+priv fn days_of(m: Moment) -> f64 { day_number(m.year, m.month, m.day) + (m.hour * 3600 + m.minute * 60 + m.second).to_f64() / 86400.0 }
 
 priv fn moments(t: Table, name: str, misfit: Misfit) -> Vec<Option<Moment>> fails { Error } {
     let .Texts(v) = t.data(name)? else { fail .WrongKind { name: name.clone(), needed: "text" } }
@@ -110,7 +132,7 @@ pub fn Table.days_between(t: Table, from: str, to: str, into: str, misfit: Misfi
     let out: Vec<f64> = []
     for r in 0..t.rows {
         let gap = std.f64.NAN
-        if a[r] is .Some(x) { if b[r] is .Some(y) { gap = y.days() - x.days() } }
+        if a[r] is .Some(x) { if b[r] is .Some(y) { gap = days_of(y) - days_of(x) } }
         out.push(gap)
     }
     let grown = copied(t)

@@ -6,7 +6,8 @@ pub struct Folds {
     pub seed: u64 = 0
     /// Rows with the same value in this column, such as a customer, stay together.
     pub group: str = ""
-    /// Each part is tested by models that only saw rows with earlier values in this column, such as a date.
+    /// Each part is tested by models that only saw rows with earlier values in this column: numbers, or texts such as
+    /// `2026-12-29` with or without a time. Other texts are refused, as `03/10/2025` does not sort by time.
     pub time: str = ""
     /// So many rows before each test are left out. For answers that take time to become known.
     pub gap: u64 = 0
@@ -29,13 +30,18 @@ pub fn Table.folds(t: Table, f: Folds, even: str) -> Vec<Fold> fails { Error } {
         if !f.group.is_empty() { fail .BadOption { name: "group" } }
         let d = t.data(f.time)?
         for r in 0..t.rows { if d.is_missing(r) { fail .BadCell { name: f.time.clone(), row: r } } }
-        let order = sort_rows_by(sort_keys(d, .Up), [r for r in 0..t.rows])
+        let keys = if d is .Texts(_) {
+            let days: Vec<f64> = []
+            for found in moments(t, f.time, .Refuse)? { days.push(if found is .Some(m) { days_of(m) } else { std.f64.NAN }) }
+            sort_keys(.Numbers(days), .Up)
+        } else { sort_keys(d, .Up) }
+        let order = sort_rows_by(keys, [r for r in 0..t.rows])
         let size = t.rows / (f.count + 1)
         for k in 0..f.count {
             let from = t.rows - (f.count - k) * size
             // Rows of the same time as the first tested one are not earlier.
             let end = from
-            while end > 0 && d.at(order[end - 1]) == d.at(order[from]) { end -= 1 }
+            while end > 0 && keys[order[end - 1]] == keys[order[from]] { end -= 1 }
             if size == 0 || end <= f.gap { fail .BadOption { name: "gap" } }
             out.push(Fold { learn: order[0..end - f.gap].to_vec(), check: order[from..from + size].to_vec() })
         }

@@ -138,7 +138,14 @@ priv fn fit_huber(x: Matrix, y: [f64], alpha: f64, reach: f64) -> Lines fails { 
         let next_w = against(own, [weights[r] * y[r] for r in 0..n])
         for i in 0..x.cols { table[i * wide + i] += alpha * size }
         table[wide * wide - 1] += 1e-12 * n.to_f64()
-        solve(mut table, mut next_w)?
+        // Columns that depend on each other share the weight, once every size counts a little against it.
+        let (spare, pull) = (table.clone(), next_w.clone())
+        let is_solved = (try { solve(mut table, mut next_w)? }).is_ok()
+        if !is_solved {
+            for i in 0..wide { spare[i * wide + i] += 1e-9 * spare[i * wide + i] + 1e-300 }
+            solve(mut spare, mut pull)?
+            next_w = move pull
+        }
         let said = times(own, next_w)
         let moved_by: f64 = 0.0
         for r in 0..n {

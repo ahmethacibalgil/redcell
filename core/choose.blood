@@ -33,13 +33,13 @@ pub fn Table.choose(t: Table, o: Choosing) -> Chosen fails { Error } {
     if !(o.alike > 0.0 && o.alike <= 1.0) { fail .BadOption { name: "alike" } }
     let _ = t.data(o.target)?
     let out = Chosen { keep: [], drop: [] }
-    // For each kept column its groups, and its distances to the mean if it holds numbers.
-    let seen: Vec<(Vec<u64>, Vec<f64>)> = []
+    // For each kept column its groups, its distances to the mean if it has a number in every row, and whether it holds numbers.
+    let seen: Vec<(Vec<u64>, Vec<f64>, bool)> = []
     for c in t.columns {
         if c.name == o.target { continue }
         let g = group_cells(c.data)
         let there = t.rows - c.data.missing()
-        let is_text = c.data is .Texts(_)
+        let (is_text, is_amount) = (c.data is .Texts(_), c.data is .Numbers(_))
         if there == 0 {
             out.drop.push((c.name.clone(), "no value at all"))
             continue
@@ -56,12 +56,15 @@ pub fn Table.choose(t: Table, o: Choosing) -> Chosen fails { Error } {
         let twin: Option<str> = .None
         for i in 0..seen.len() {
             // Groups are numbered by their first rows, so columns that tell the same rows apart have equal numbers.
-            if seen[i].0 == g.of_row {
+            // Numbers have an order, too: they are only the same if they follow one line.
+            if !is_amount && !seen[i].2 && seen[i].0 == g.of_row {
                 twin = .Some("tells the same rows apart as ${out.keep[i]}")
                 break
             }
-            if line.is_empty() || seen[i].1.is_empty() { continue }
-            let link = product(line, seen[i].1)
+            if !is_amount || !seen[i].2 { continue }
+            let link = if !line.is_empty() && !seen[i].1.is_empty() { product(line, seen[i].1) }
+                else if has_same_gaps(c.data, t.data(out.keep[i])?) { correlation(t.numbers(c.name)?, t.numbers(out.keep[i])?)? }
+                else { 0.0 }
             if std.f64.abs(link) >= o.alike {
                 twin = .Some("correlation of ${short(.Number(link))} with ${out.keep[i]}")
                 break
@@ -72,7 +75,7 @@ pub fn Table.choose(t: Table, o: Choosing) -> Chosen fails { Error } {
             continue
         }
         out.keep.push(c.name.clone())
-        seen.push((g.of_row.clone(), move line))
+        seen.push((g.of_row.clone(), move line, is_amount))
     }
     let .Some(way) = o.by else { return out }
     if out.keep.is_empty() { fail .Empty }
@@ -89,4 +92,10 @@ pub fn Table.choose(t: Table, o: Choosing) -> Chosen fails { Error } {
     }
     out.keep = keep
     out
+}
+
+/// Whether both columns miss the same cells. If not, each gap says something of its own.
+priv fn has_same_gaps(a: Data, b: Data) -> bool {
+    for r in 0..a.len() { if a.is_missing(r) != b.is_missing(r) { return false } }
+    true
 }

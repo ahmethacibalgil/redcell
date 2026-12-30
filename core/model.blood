@@ -81,6 +81,11 @@ priv fn started(t: Table, o: Training) -> Start fails { Error } {
     if features.is_empty() { for c in known.columns { if c.name != o.target && c.data.missing() < known.rows { features.push(c.name.clone()) } } }
     let seen = Set.new<str>()
     for f in features { if f == o.target || !seen.insert(f.clone()) { fail .DuplicateColumn { name: f.clone() } } }
+    // A step that reads the answer would give it away.
+    for s in o.steps {
+        let read = match s.1 { .Times { other } => other.clone(), .FillBy { other } => other.clone(), _ => "" }
+        if read == o.target { fail .BadOption { name: "steps" } }
+    }
     let is_class = o.is_class || !(known.data(o.target)? is .Numbers(_))
     let classes: Vec<str> = []
     let y: Vec<f64> = []
@@ -111,6 +116,8 @@ priv fn started(t: Table, o: Training) -> Start fails { Error } {
         goal.is_balanced = true
     }
     let recipe = learn_recipe(part, features, o.scale, o.steps, goal)?
+    // The same step twice makes a column twice, and a file with that is refused.
+    if !are_unique(["${r.name}\n${r.label}" for r in recipe.rules]) { fail .BadOption { name: "steps" } }
     if o.learner is .Binned { .. } { for rule in mut recipe.rules { if rule.fills.is_none() && ((rule.is_number && rule.source is .Cell) || rule.source is .Place) { rule.keeps_gaps = .Some(true) } } }
     let x = recipe.apply(part)?
     hide_targets(part, recipe, o.steps, goal, mut x)?

@@ -1,0 +1,111 @@
+/// One test for each mistake that a review of 0.2.0 found.
+namespace redcell
+
+priv fn table_of(text: str) -> Table fails { Error } { parse_csv(std.bytes.of_str(text), CsvReader {})? }
+
+test "a model opens again when two spellings of a value are one to it" {
+    for text in ["t,y\nTrue,1\ntrue,2\nb,3\n", "t,y\n1.5,1\n1.50,2\nb,3\n"] {
+        let m = train(table_of(text)?, Training { target: "y", learner: .Line {} })?
+        let again = open_model(m.save())?
+        assert again.raw(table_of(text)?)?.data == m.raw(table_of(text)?)?.data
+    }
+}
+
+test "a rare class that only the held rows have leaves a sound model" {
+    let t = table_of("x,y\n1,no\n2,no\n3,no\n4,yes\n5,no\n6,no\n7,no\n8,no\n")?
+    for seed in 0..12u64 {
+        let m = train(t, Training { target: "y", learner: .Binned { patience: 2, hold: 0.25, leaf: 1, seed } })?
+        for x in m.raw(t)?.data { assert std.f64.is_finite(x) }
+        let _ = open_model(m.save())?
+    }
+}
+
+test "drift sees new numbers in a column that had few" {
+    let (before, now) = (Table.new(), Table.new())
+    before.put("same", .Numbers(Vec.filled(1000, 5.0)))?
+    before.put("flag", .Numbers([(i % 2).to_f64() for i in 0..1000u64]))?
+    before.put("still", .Numbers([(i % 3).to_f64() for i in 0..1000u64]))?
+    before.put("gone", .Numbers([i.to_f64() for i in 0..1000u64]))?
+    now.put("same", .Numbers(Vec.filled(1000, 100.0)))?
+    now.put("flag", .Numbers([if i % 2 == 0 { -50.0 } else { 70.0 } for i in 0..1000u64]))?
+    now.put("still", .Numbers([(i % 3).to_f64() for i in 0..1000u64]))?
+    now.put("gone", .Numbers(Vec.filled(1000, std.f64.NAN)))?
+    let d = before.drift(now)?
+    for s in d.shifts { assert s.is_large() == (s.name != "still") }
+    for note in d.notes() { assert !note.contains("NaN") }
+    assert before.drift(before)?.notes().is_empty()
+}
+
+test "no step reads the answer or makes a column twice" {
+    let t = table_of("a,b,y\n1,2,3\n2,1,5\n3,5,1\n4,4,9\n")?
+    let bad: Vec<Vec<(str, Step)>> = [[("a", .Times { other: "y" })], [("a", .FillBy { other: "y" })], [("a", .Gaps), ("a", .Gaps)]]
+    for steps in bad { assert (try { train(t, Training { target: "y", learner: .Line {}, steps: steps.clone() })? }).is_err() }
+    let _ = train(t, Training { target: "y", learner: .Line {}, steps: [("a", .Times { other: "b" })] })?
+}
+
+test "nothing but a fraction and a zone may follow a time" {
+    for good in ["2026-12-29", "2026-12-29T06:30", "2026-12-29 06:30:05", "2026-12-29T06:30:05.123Z", "2026-12-29T06:30Z", "2026-12-29 06:30:05+00:00", "2026-12-29T06:30-0330", "2026-12-29T06:30:05 UTC"] {
+        assert moment_of(good).is_some()
+    }
+    for bad in ["2026-12-29T06:30:00 PM", "2026-12-29T06:30:00banana", "2026-12-29T06:30:0099", "2026-12-29T06:30Zzz", "2026-12-29T06:30:05.", "2026-12-29T06:30+3", "2026-12-29T06:30:", "2026-12-29T06"] {
+        assert moment_of(bad).is_none()
+    }
+}
+
+test "a column may be called like one of ours" {
+    let t = table_of("answer,rows,yes,cluster,price,sold\n1,2,1,5,3,yes\n2,1,3,6,5,no\n3,5,2,7,1,yes\n4,4,6,8,9,no\n5,1,1,2,2,yes\n")?
+    let m = train(t.drop(["sold"])?, Training { target: "price", learner: .Line {} })?
+    assert m.partial(t, "answer", 3)?.names() == ["answer", "answer 2"]
+    let _ = m.insight(t, "Names")?
+    let c = train(t, Training { target: "sold", learner: .Tree {} })?
+    assert c.partial(t, "yes", 3)?.width() == 3
+    assert find_clusters(t, Clustering { features: ["rows", "cluster"], count: 2 })?.table()?.names() == ["cluster", "rows", "rows 2", "cluster 2"]
+}
+
+test "folds by time refuse dates that do not sort" {
+    let t = table_of("day,y\n05/01/2024,1\n01/12/2025,2\n02/11/2025,3\n03/10/2025,4\n03/11/2025,5\n03/12/2025,6\n")?
+    assert (try { t.folds(Folds { count: 2, time: "day" }, "")? }).is_err()
+    let u = table_of("day,y\n2024-05-01T10:00,1\n2024-05-01 09:00,2\n2025-01-12,3\n2025-02-11,4\n2025-03-10,5\n2025-03-11,6\n")?
+    assert u.folds(Folds { count: 2, time: "day" }, "")?[0].learn == [1, 0]
+}
+
+test "Huber's line stands on columns that depend on each other" {
+    let t = table_of("x,z,y\n1,2,1\n2,4,2\n3,6,3\n4,8,4\n")?
+    let said = train(t, Training { target: "y", learner: .Huber {} })?.raw(t)?.data
+    for i in 0..4u64 { assert std.f64.abs(said[i] - (i + 1).to_f64()) < 1e-3 }
+    let _ = train(table_of("x,t,y\n1,a,1\n2,b,2\n3,c,4\n")?, Training { target: "y", learner: .Huber {} })?
+}
+
+test "means far apart meet in the middle" {
+    let t = Table.new()
+    t.put("v", .Numbers([1e308, -1e308, 1e308, -1e308]))?
+    assert t.running("v", .Mean, [])?.numbers("v running mean")?[1] == 0.0
+    assert t.rolling("v", .Mean, Window { size: 2 })?.numbers("v mean 2")?[1..] == [0.0, 0.0, 0.0]
+    let u = Table.new()
+    u.put("v", .Numbers([std.f64.INFINITY, 1.0, 2.0, 3.0]))?
+    assert u.running("v", .Mean, [])?.numbers("v running mean")?[3] == std.f64.INFINITY
+}
+
+test "a count is never missing" {
+    let t = Table.new()
+    t.put("v", .Numbers([std.f64.NAN, 1.0, 2.0]))?
+    assert t.running("v", .Count, [])?.numbers("v running count")? == [0.0, 1.0, 2.0]
+    assert t.rolling("v", .Count, Window { size: 2, skip: 1 })?.numbers("v count 2")? == [0.0, 0.0, 1.0]
+}
+
+test "means by one and by two columns get different names" {
+    let t = table_of("g,h,v\na,x,1\na,y,2\nb,x,3\n")?
+    let both = t.group_value("v", .Mean, ["g", "h"])?.group_value("v", .Mean, ["g"])?
+    assert both.width() == 5
+}
+
+test "the size of the unit does not change whether groups differ" {
+    let (a, b): (Vec<f64>, Vec<f64>) = ([1.0, 2.0, 3.0], [1.5, 2.5, 3.0])
+    let (p, range) = (welch(a, b)?.p, difference_range(a, b, 0.9)?)
+    for unit in [1e-200f64, 1e-90, 1e90, 1e200] {
+        let (x, y) = ([v * unit for v in a], [v * unit for v in b])
+        assert std.f64.abs(welch(x, y)?.p - p) < 1e-9
+        let r = difference_range(x, y, 0.9)?
+        assert std.f64.abs(r.0 / unit - range.0) < 1e-9 && std.f64.abs(r.1 / unit - range.1) < 1e-9
+    }
+}

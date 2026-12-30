@@ -35,6 +35,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Bef
 
 ### Fixed
 - Tiny numbers such as `1e-200` no longer count as constant.
+- Text after the time of a date, such as `06:30:00 PM`, makes the cell a misfit instead of being passed over.
 - Saved trees that miss a field, name an unknown one or share a branch are refused.
 
 ## [0.1.0] - 2026-12-30

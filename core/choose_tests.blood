@@ -15,11 +15,29 @@ test "columns without use are left out, each with its reason" {
     let plain = homes.drop(["sold"])?.choose(Choosing { target: "price" })?
     assert plain.keep == ["size", "age", "town", "noise"]
     let why = plain.table()?
-    assert why.rows == 6 && why.cell("reason", 0)? == .Text("tells the same rows apart as size")
+    assert why.rows == 6 && why.cell("reason", 0)? == .Text("correlation of 1 with size")
     assert why.cell("reason", 1)? == .Text("the same value in every row")
     let o = Choosing { target: "price", by: .Some(Training { target: "", learner: .Lasso { alpha: 5.0 } }) }
     let best = homes.drop(["sold"])?.choose(o)?
     assert best.keep.contains("size") && !best.keep.contains("noise")
+}
+
+test "numbers that all differ are not copies of each other" {
+    let t = parse_csv(std.bytes.of_str("a,b,y\n1,5,1\n2,1,2\n3,9,3\n4,2,1\n"), CsvReader {})?
+    assert t.choose(Choosing { target: "y" })?.keep == ["a", "b"]
+    let state: u64 = 3
+    let useful: Vec<f64> = [part_of_one(mut state) for _ in 0..200u64]
+    let rows = Table.new()
+    rows.put("noise", .Numbers([part_of_one(mut state) for _ in 0..200u64]))?
+    rows.put("useful", .Numbers(useful.clone()))?
+    rows.put("y", .Numbers([x * 3.0 for x in useful]))?
+    let found = rows.choose(Choosing { target: "y", by: .Some(Training { target: "", learner: .Tree { depth: 6 } }) })?
+    assert found.keep.contains("useful")
+}
+
+test "gaps in the same rows do not hide a copy, and gaps elsewhere keep a column" {
+    let t = parse_csv(std.bytes.of_str("a,b,c,y\n1,2,2,1\n,,4,2\n3,6,,3\n4,8,8,1\n7,14,14,5\n"), CsvReader {})?
+    assert t.choose(Choosing { target: "y" })?.keep == ["a", "c"]
 }
 
 test "choosing columns checks what it is given" {

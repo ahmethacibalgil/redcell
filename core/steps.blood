@@ -5,7 +5,7 @@ namespace redcell
 pub enum Step {
     /// Numbers: scale by the median and the width of the middle half, so that outliers do not set the scale.
     Robust
-    /// Numbers: bend a lopsided column into a bell, with the power that fits best (Yeo and Johnson's).
+    /// Numbers: bend a lopsided column into a bell, with the power from -8 to 8 that fits best (Yeo and Johnson's).
     Bend
     /// Numbers: the logarithm of 1 plus the number. Below 0 it is mirrored.
     Log

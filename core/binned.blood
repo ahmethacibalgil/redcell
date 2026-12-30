@@ -298,8 +298,8 @@ priv fn fit_binned(x: Matrix, goal: Goal, held: Option<(Matrix, Vec<f64>)>, p: P
         let shares = node_value(goal, [i for i in 0..x.rows])
         // Every class that is there has the same share of balanced rows.
         for k in 0..shares.len() { shares[k] *= goal.weights[k] }
-        if outputs == 1 { base.push(std.f64.ln(shares[1] / shares[0])) }
         // A class that only the held rows have starts very low.
+        if outputs == 1 { base.push(std.f64.ln(std.f64.max(shares[1], 1e-9) / std.f64.max(shares[0], 1e-9))) }
         else { for s in shares { base.push(std.f64.ln(std.f64.max(s, 1e-9))) } }
     }
     let is_even = goal.classes == 0

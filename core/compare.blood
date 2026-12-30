@@ -111,6 +111,17 @@ priv fn testable(v: [f64], least: u64) -> Vec<f64> fails { Error } {
     out
 }
 
+/// Two groups around a middle between them, in units of `unit`, if their squares would be too small or too large to
+/// hold. Otherwise as they are, with 1.
+priv fn levelled(move a: Vec<f64>, move b: Vec<f64>) -> (Vec<f64>, Vec<f64>, f64) {
+    let unit = std.f64.max(spread(a), if b.is_empty() { 0.0 } else { spread(b) })
+    if unit == 0.0 || !std.f64.is_finite(unit) || (unit > 1e-70 && unit < 1e70) { return (move a, move b, 1.0) }
+    let middle = mean(a)
+    for x in mut a { x = x / unit - middle / unit }
+    for x in mut b { x = x / unit - middle / unit }
+    (move a, move b, unit)
+}
+
 /// The standard error of the difference of two means, and the degrees of freedom it has, by Welch.
 priv fn welch_error(a: [f64], b: [f64]) -> (f64, f64) {
     let (na, nb) = (a.len().to_f64(), b.len().to_f64())
@@ -121,7 +132,7 @@ priv fn welch_error(a: [f64], b: [f64]) -> (f64, f64) {
 /// Do two groups have different means? They may vary by different amounts. The value is t, above 0 if `a` has the
 /// higher mean, and the effect is Cohen's d: 0.2 is small, 0.8 is large.
 pub fn welch(a: [f64], b: [f64]) -> Finding fails { Error } {
-    let (x, y) = (testable(a, 2)?, testable(b, 2)?)
+    let (x, y, _) = levelled(testable(a, 2)?, testable(b, 2)?)
     let gap = mean(x) - mean(y)
     let (error, freedom) = welch_error(x, y)
     let (nx, ny) = (x.len().to_f64(), y.len().to_f64())
@@ -142,12 +153,12 @@ pub fn mean_range(v: [f64], sure: f64) -> (f64, f64) fails { Error } {
 /// The same for the mean of `a` less the mean of `b`.
 pub fn difference_range(a: [f64], b: [f64], sure: f64) -> (f64, f64) fails { Error } {
     if !(sure > 0.0 && sure < 1.0) { fail .BadOption { name: "sure" } }
-    let (x, y) = (testable(a, 2)?, testable(b, 2)?)
+    let (x, y, unit) = levelled(testable(a, 2)?, testable(b, 2)?)
     let gap = mean(x) - mean(y)
     let (error, freedom) = welch_error(x, y)
     if error == 0.0 { return (gap, gap) }
     let reach = t_limit(1.0 - sure, freedom) * error
-    (gap - reach, gap + reach)
+    ((gap - reach) * unit, (gap + reach) * unit)
 }
 
 /// Does one group tend to have higher numbers? It only looks at their order, so outliers matter little. The value is
@@ -230,7 +241,7 @@ pub fn chi_square(t: Table, a: str, b: str) -> Finding fails { Error } {
 /// that lies between the groups. Rows with a gap in either column are left out.
 pub fn anova(t: Table, name: str, by: str) -> Finding fails { Error } {
     let known = t.select([by.clone(), name.clone()])?.drop_missing([])?
-    let v = testable(needed_numbers(known.data(name)?, name)?, 1)?
+    let (v, _, _) = levelled(testable(needed_numbers(known.data(name)?, name)?, 1)?, [])
     let groups = grouped(known, [0])
     if groups.len() < 2 { fail .OneClass }
     if v.len() <= groups.len() { fail .Empty }

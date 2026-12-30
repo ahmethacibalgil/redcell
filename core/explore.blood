@@ -283,7 +283,7 @@ pub fn Clusters.table(c: Clusters) -> Table fails { Error } {
     out.put("cluster", .Numbers([k.to_f64() for k in 0..c.sizes.len()]))?
     out.put("rows", .Numbers([n.to_f64() for n in c.sizes]))?
     let names = c.recipe.names()
-    for i in 0..names.len() { add(mut out, names[i], .Numbers([c.centres.at(k, i) for k in 0..c.sizes.len()]))? }
+    for i in 0..names.len() { out.put(free_name(out.names(), names[i]), .Numbers([c.centres.at(k, i) for k in 0..c.sizes.len()]))? }
     out
 }
 

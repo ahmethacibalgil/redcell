@@ -31,9 +31,11 @@ const NOTHING: Tally = Tally { n: 0.0, total: 0.0, mean: 0.0, squares: 0.0, leas
     if b.n == 0.0 { return a }
     let n = a.n + b.n
     let gap = b.mean - a.mean
+    let is_far = !std.f64.is_finite(gap)
     Tally {
         n, total: a.total + b.total
-        mean: a.mean + gap * (b.n / n)
+        // Two large numbers of different sign can be too far apart to subtract.
+        mean: if is_far { a.mean * (a.n / n) + b.mean * (b.n / n) } else { a.mean + gap * (b.n / n) }
         squares: a.squares + b.squares + gap * gap * (a.n * b.n / n)
         least: std.f64.min(a.least, b.least), most: std.f64.max(a.most, b.most)
         first: a.first, last: b.last
@@ -67,7 +69,7 @@ pub fn Table.rolling(t: Table, name: str, sum: Sum, o: Window) -> Table fails { 
     let least = if o.least == 0 { o.size } else { o.least }
     if least > o.size { fail .BadOption { name: "least" } }
     let v = needed_numbers(t.data(name)?, name)?
-    let out: Vec<f64> = Vec.filled(t.rows, std.f64.NAN)
+    let out: Vec<f64> = Vec.filled(t.rows, if sum == .Count { 0.0 } else { std.f64.NAN })
     if o.by.is_empty() && sum != .Median && sum != .Distinct {
         let found = plain_windows(v, o.size, least, sum) ?? tallied_windows(v, o.size, least, sum)
         if o.skip == 0 { out = move found } else { for r in o.skip..std.num.max(t.rows, o.skip) { out[r] = found[r - o.skip] } }
@@ -173,7 +175,7 @@ pub fn Table.running(t: Table, name: str, sum: Sum, by: [str]) -> Table fails { 
         let so_far = NOTHING
         for r in rows {
             so_far = joined(so_far, tally_of(v[r]))
-            out[r] = if so_far.n == 0.0 { std.f64.NAN } else { so_far.value(sum) }
+            out[r] = if so_far.n == 0.0 && sum != .Count { std.f64.NAN } else { so_far.value(sum) }
         }
     }
     let grown = copied(t)
@@ -275,6 +277,6 @@ pub fn Table.group_value(t: Table, name: str, sum: Sum, by: [str]) -> Table fail
     if sums_at_once(d, g.of_row, g.first.len(), sum) is .Some(all) { found = all }
     else { for rows in lists_of(g) { found.push(summed(d, ids, rows, sum, name)?) } }
     let grown = copied(t)
-    add(mut grown, "$name ${sum.name()} by ${by[0]}", .Numbers([found[k] for k in g.of_row]))?
+    add(mut grown, "$name ${sum.name()} by ${std.text.join(by.to_vec(), ", ")}", .Numbers([found[k] for k in g.of_row]))?
     grown
 }

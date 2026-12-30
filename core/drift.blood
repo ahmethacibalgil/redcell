@@ -5,7 +5,8 @@ namespace redcell
 @derive(std.Json) priv struct Usual {
     name: str
     is_number: bool
-    /// For numbers: the ends of up to 20 bins with even shares. The last one has no end.
+    /// For numbers: the ends of up to 20 bins with even shares, and of one below them all. What is above the last end
+    /// was higher than all training rows, so that there is a place for whatever is new.
     edges: Vec<f64>
     /// For all else: the most common values.
     values: Vec<str>
@@ -26,13 +27,31 @@ priv fn usual_of(name: str, d: Data) -> Usual {
         if !s.is_empty() {
             out.middle = quantile_sorted(s, 0.5)
             let points = edges_of(s, MOST_BINS + 1)
-            for i in 1..points.len() - 1 { if (out.edges.is_empty() || points[i] > out.edges[out.edges.len() - 1]) && points[i] < s[s.len() - 1] { out.edges.push(points[i]) } }
+            let (low, high) = (std.f64.INFINITY, -std.f64.INFINITY)
+            for x in v { if std.f64.is_finite(x) {
+                low = std.f64.min(low, x)
+                high = std.f64.max(high, x)
+            } }
+            let below_all = just_below(low)
+            if std.f64.is_finite(below_all) { out.edges.push(below_all) }
+            for i in 1..points.len() - 1 { if (out.edges.is_empty() || points[i] > out.edges[out.edges.len() - 1]) && points[i] < high { out.edges.push(points[i]) } }
+            if out.edges.is_empty() || high > out.edges[out.edges.len() - 1] { out.edges.push(high) }
         }
     } else {
-        for c in counted(d) { if out.values.len() < MOST_KNOWN { out.values.push(plain(c.0)) } }
+        for c in counted(d) { if out.values.len() < MOST_KNOWN { 
+            // Texts such as `True` and `true` are one value to a model.
+            let text = plain(c.0)
+            if !out.values.contains(text) { out.values.push(move text) }
+        } }
     }
     out.shares = shares_in(out, d)
     out
+}
+
+/// The next lower number that there is.
+priv fn just_below(x: f64) -> f64 {
+    if x == 0.0 { return -std.f64.from_bits(1) }
+    std.f64.from_bits(if x > 0.0 { x.to_bits() - 1 } else { x.to_bits() + 1 })
 }
 
 /// How the cells spread over the bins or values of `u`.
@@ -103,7 +122,7 @@ priv fn shift_of(u: Usual, d: Data) -> Shift fails { Error } {
     }
     let labels: Vec<str> = []
     for i in 0..now.len() {
-        labels.push(if i == bins + 1 { "missing" } else if i == bins { "any other" } else if !u.is_number { u.values[i].clone() } else if i < u.edges.len() { "up to ${short(.Number(u.edges[i]))}" } else { "more" })
+        labels.push(if i == bins + 1 { "missing" } else if i == bins { "any other" } else if !u.is_number { u.values[i].clone() } else if i == 0 && u.edges.len() > 0 { "less than before" } else if i < u.edges.len() { "up to ${short(.Number(u.edges[i]))}" } else { "more than before" })
     }
     Shift {
         name: u.name.clone(), index, gap, p: if used < 2.0 { 1.0 } else { gamma_above(square / 2.0, (used - 1.0) / 2.0) }
@@ -160,6 +179,8 @@ pub fn Drift.notes(d: Drift) -> Vec<str> {
         if s.unknown > s.before[s.before.len() - 2] + 0.02 { out.push("${percent(s.unknown)} of the rows have a value in ${s.name} that was unknown or rare in training.") }
         if !is_some(s) { continue }
         let much = if s.is_large() { "a lot" } else { "somewhat" }
+        // Without a single number there is no middle, and the gaps are told above.
+        if s.gap == s.gap && s.middles.1 != s.middles.1 { continue }
         if s.gap == s.gap { out.push("${s.name} has changed $much: the middle went from ${short(.Number(s.middles.0))} to ${short(.Number(s.middles.1))}.") }
         else {
             let at: u64 = 0

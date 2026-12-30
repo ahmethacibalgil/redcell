@@ -48,7 +48,7 @@ priv fn looked_at(r: Recipe) -> Vec<str> {
 }
 
 /// What the model says on average if every row had this value in the column `name`: one row for each of up to `points`
-/// values, and one column of answers, or one per class. It shows the shape of what was learned. Values
+/// values, and one column of answers, or one per class, with ` 2` added to a name that `name` has already. It shows the shape of what was learned. Values
 /// that hardly go with the rest of a row can mislead.
 pub fn Model.partial(m: Model, t: Table, name: str, points: u64) -> Table fails { Error } {
     if points < 2 || points > 1000 { fail .BadOption { name: "points" } }
@@ -87,7 +87,7 @@ pub fn Model.partial(m: Model, t: Table, name: str, points: u64) -> Table fails 
         .Texts(_) => .Texts([if c is .Text(x) { .Some(x.clone()) } else { .None } for c in cells])
         .Flags(_) => .Flags([if c is .Flag(x) { .Some(x) } else { .None } for c in cells])
     })?
-    if m.classes.is_empty() { add(mut out, "answer", .Numbers(answers[0].clone()))? } else { for k in 0..width { add(mut out, m.classes[k], .Numbers(answers[k].clone()))? } }
+    if m.classes.is_empty() { out.put(free_name(out.names(), "answer"), .Numbers(answers[0].clone()))? } else { for k in 0..width { out.put(free_name(out.names(), m.classes[k]), .Numbers(answers[k].clone()))? } }
     out
 }
 

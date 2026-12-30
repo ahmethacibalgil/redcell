@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Bef
 ## [Unreleased]
 
 ### Added
+- `drift` compares new rows with those a model was trained on: an index, a test and plain sentences per column, and a page. It also works on two tables.
+- `importance`, `partial`, `credit` (Shapley values) and `insight` tell what a model relies on. `Board.html` and `Clusters.chart` show a search and clusters.
 - `automl` tries several learners and options and gives the best model, or a few joined. `tune` does the same for ways of your own, `vary` draws them. Both have a `_wide` form for all cores with the same result.
 - `Folds`: tests by group or in the order of time, for `cross_check_by`, `tune` and `automl`. `measure` scores by surprise, area, F1 or misses.
 - `calibrate` makes chances come true as often as they say. `learn_margins` and `train_with_margins` give `intervals` for amounts and `likely` classes that hold in a promised share of cases.

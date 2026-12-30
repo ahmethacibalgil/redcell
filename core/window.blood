@@ -68,11 +68,14 @@ pub fn Table.rolling(t: Table, name: str, sum: Sum, o: Window) -> Table fails { 
     if least > o.size { fail .BadOption { name: "least" } }
     let v = needed_numbers(t.data(name)?, name)?
     let out: Vec<f64> = Vec.filled(t.rows, std.f64.NAN)
-    for rows in rows_by(t, o.by)? {
+    if o.by.is_empty() && sum != .Median && sum != .Distinct {
+        let found = plain_windows(v, o.size, least, sum) ?? tallied_windows(v, o.size, least, sum)
+        if o.skip == 0 { out = move found } else { for r in o.skip..std.num.max(t.rows, o.skip) { out[r] = found[r - o.skip] } }
+    } else { for rows in rows_by(t, o.by)? {
         let found = if sum == .Median || sum == .Distinct { sorted_windows([v[r] for r in rows], o.size, least, sum) }
             else { tallied_windows([v[r] for r in rows], o.size, least, sum) }
         for i in o.skip..std.num.max(rows.len(), o.skip) { out[rows[i]] = found[i - o.skip] }
-    }
+    } }
     let grown = t.clone()
     add(mut grown, "$name ${sum.name()} ${o.size}", .Numbers(out))?
     grown
@@ -98,6 +101,46 @@ priv fn tallied_windows(v: [f64], size: u64, least: u64, sum: Sum) -> Vec<f64> {
         out.push(if found.n < least.to_f64() && sum != .Count { std.f64.NAN } else { found.value(sum) })
     }
     out
+}
+
+/// `tallied_windows` for sums that need one number per window, when there are no gaps and nothing too large to add.
+priv fn plain_windows(v: [f64], size: u64, least: u64, sum: Sum) -> Option<Vec<f64>> {
+    if !(sum == .Mean || sum == .Total || sum == .Least || sum == .Most) { return .None }
+    let is_plain = true
+    for x in v { if !(std.f64.abs(x) < 1e290) { is_plain = false } }
+    if !is_plain { return .None }
+    .Some(match sum {
+        .Least => folded_windows(v, size, least, { a, b => if a < b { a } else { b } }, { x, _ => x })
+        .Most => folded_windows(v, size, least, { a, b => if a > b { a } else { b } }, { x, _ => x })
+        .Mean => folded_windows(v, size, least, { a, b => a + b }, { x, n => x / n })
+        _ => folded_windows(v, size, least, { a, b => a + b }, { x, _ => x })
+    })
+}
+
+priv fn folded_windows(v: [f64], size: u64, least: u64, join: (f64, f64) -> f64, say: (f64, f64) -> f64) -> Vec<f64> {
+    let n = v.len()
+    let out = v.to_vec()
+    // First the end of every block, from its last number back.
+    for q in 1..n {
+        let i = n - 1 - q
+        if i % size != size - 1 { out[i] = join(v[i], out[i + 1]) }
+    }
+    // Then the starts, block by block. What a window needs of the block before is still there.
+    let ends: Vec<f64> = move out
+    let found: Vec<f64> = Vec.with_capacity(n)
+    let from: u64 = 0
+    while from < n {
+        let to = std.num.min(from + size, n)
+        let start = v[from]
+        for i in from..to {
+            if i > from { start = join(start, v[i]) }
+            let all = if from == 0 || i + 1 == from + size { start } else { join(ends[i + 1 - size], start) }
+            let count = std.num.min(i + 1, size)
+            found.push(if count < least { std.f64.NAN } else { say(all, count.to_f64()) })
+        }
+        from = to
+    }
+    found
 }
 
 /// The numbers of the window are kept in order, for sums that need that.

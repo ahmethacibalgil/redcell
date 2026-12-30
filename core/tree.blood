@@ -15,7 +15,7 @@ namespace redcell
 }
 
 /// Whether a row with this number goes to the left.
-@inline priv fn Node.is_left(n: Node, x: f64) -> bool { x <= n.cut || (x != x && n.gaps_left.is_some()) }
+@inline priv fn goes_left(n: Node, x: f64) -> bool { x <= n.cut || (x != x && n.gaps_left.is_some()) }
 
 priv fn leaf(move value: Vec<f64>) -> Node { Node { feature: 0, cut: 0.0, left: 0, right: 0, value } }
 
@@ -347,7 +347,7 @@ priv fn path(t: Tree, x: [f64]) -> Vec<u64> {
     let at: u64 = 0
     let out: Vec<u64> = [0]
     while t.nodes[at].left != 0 {
-        at = if t.nodes[at].is_left(x[t.nodes[at].feature]) { t.nodes[at].left } else { t.nodes[at].right }
+        at = if goes_left(t.nodes[at], x[t.nodes[at].feature]) { t.nodes[at].left } else { t.nodes[at].right }
         out.push(at)
     }
     out
@@ -355,6 +355,6 @@ priv fn path(t: Tree, x: [f64]) -> Vec<u64> {
 
 priv fn leaf_at(t: Tree, x: [f64]) -> u64 {
     let at: u64 = 0
-    while t.nodes[at].left != 0 { at = if t.nodes[at].is_left(x[t.nodes[at].feature]) { t.nodes[at].left } else { t.nodes[at].right } }
+    while t.nodes[at].left != 0 { at = if goes_left(t.nodes[at], x[t.nodes[at].feature]) { t.nodes[at].left } else { t.nodes[at].right } }
     at
 }

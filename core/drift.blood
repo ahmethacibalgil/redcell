@@ -1,0 +1,267 @@
+/// Has the world changed since the model was trained? Compares new rows with those it learned from.
+namespace redcell
+
+/// What the training rows had in one column.
+@derive(std.Json) priv struct Usual {
+    name: str
+    is_number: bool
+    /// For numbers: the ends of up to 20 bins with even shares. The last one has no end.
+    edges: Vec<f64>
+    /// For all else: the most common values.
+    values: Vec<str>
+    /// The share of the rows in each bin or with each value, then with any other value, then without one.
+    shares: Vec<f64>
+    middle: f64
+    rows: u64
+}
+
+const MOST_BINS: u64 = 20
+const MOST_KNOWN: u64 = 50
+
+priv fn usual_of(name: str, d: Data) -> Usual {
+    let out = Usual { name: name.clone(), is_number: d is .Numbers(_), edges: [], values: [], shares: [], middle: 0.0, rows: d.len() }
+    if d is .Numbers(v) {
+        // Of many rows a sample shows the limits well enough. The shares are counted over all rows.
+        let s = sorted(finite(some_of(v, 10000, 0)))
+        if !s.is_empty() {
+            out.middle = quantile_sorted(s, 0.5)
+            let points = edges_of(s, MOST_BINS + 1)
+            for i in 1..points.len() - 1 { if (out.edges.is_empty() || points[i] > out.edges[out.edges.len() - 1]) && points[i] < s[s.len() - 1] { out.edges.push(points[i]) } }
+        }
+    } else {
+        for c in counted(d) { if out.values.len() < MOST_KNOWN { out.values.push(plain(c.0)) } }
+    }
+    out.shares = shares_in(out, d)
+    out
+}
+
+/// How the cells spread over the bins or values of `u`.
+priv fn shares_in(u: Usual, d: Data) -> Vec<f64> {
+    let n = if u.is_number { u.edges.len() + 1 } else { u.values.len() }
+    let out: Vec<f64> = Vec.filled(n + 2, 0.0)
+    if d is .Numbers(v) { for x in v { if u.is_number { out[if x != x { n + 1 } else { std.slice.partition_point(u.edges, |e: f64| -> bool { e < x }) }] += 1.0 } } }
+    if !u.is_number || !(d is .Numbers(_)) {
+        let index = Map.new<str, u64>()
+        for k in 0..u.values.len() { index.insert(u.values[k].clone(), k) }
+        let g = group_cells(d)
+        let places = [if d.is_missing(r) { n + 1 } else { index.lookup(plain(d.at(r))) ?? n } for r in g.first]
+        for k in g.of_row { out[places[k]] += 1.0 }
+    }
+    [c / std.f64.max(d.len().to_f64(), 1.0) for c in out]
+}
+
+/// How one column changed.
+pub struct Shift {
+    pub name: str
+    /// The population stability index: below 0.1 little has changed, above 0.25 a lot.
+    pub index: f64
+    /// The largest gap between the shares of rows below the same number, as in `kolmogorov`. NaN for texts and flags.
+    pub gap: f64
+    /// How often chance alone would give such a change.
+    pub p: f64
+    /// The share of rows with a value that the training rows did not have among their common ones.
+    pub unknown: f64
+    pub missing_before: f64
+    pub missing_now: f64
+    priv before: Vec<f64>
+    priv now: Vec<f64>
+    priv labels: Vec<str>
+    priv middles: (f64, f64)
+}
+
+/// How the columns changed, the most changed one first.
+pub struct Drift { pub shifts: Vec<Shift>, pub rows_before: u64, pub rows_now: u64 }
+
+priv fn shift_of(u: Usual, d: Data) -> Shift fails { Error } {
+    if u.is_number != (d is .Numbers(_)) && d.missing() < d.len() { fail .WrongKind { name: u.name.clone(), needed: if u.is_number { "number" } else { "text" } } }
+    let now = shares_in(u, d)
+    let (n, m) = (u.rows.to_f64(), d.len().to_f64())
+    let (index, square, used): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for i in 0..now.len() {
+        let (a, b) = (u.shares[i], now[i])
+        if a + b == 0.0 { continue }
+        used += 1.0
+        // An empty bin counts as half a row, as no share may be 0 here.
+        let (x, y) = (std.f64.max(a, 0.5 / n), std.f64.max(b, 0.5 / m))
+        index += (y - x) * std.f64.ln(y / x)
+        // Chi-square for two groups of rows.
+        square += (a - b) * (a - b) / ((a * n + b * m) / (n + m)) * (n * m / (n + m))
+    }
+    let gap: f64 = std.f64.NAN
+    let middle: f64 = std.f64.NAN
+    let bins = now.len() - 2
+    if u.is_number {
+        gap = 0.0
+        let (low, high): (f64, f64) = (0.0, 0.0)
+        let (here, there) = (std.f64.max(1.0 - u.shares[bins + 1], 1e-300), std.f64.max(1.0 - now[bins + 1], 1e-300))
+        for i in 0..bins {
+            low += u.shares[i] / here
+            high += now[i] / there
+            gap = std.f64.max(gap, std.f64.abs(low - high))
+        }
+        if d is .Numbers(v) { middle = median(finite(v)) }
+    }
+    let labels: Vec<str> = []
+    for i in 0..now.len() {
+        labels.push(if i == bins + 1 { "missing" } else if i == bins { "any other" } else if !u.is_number { u.values[i].clone() } else if i < u.edges.len() { "up to ${short(.Number(u.edges[i]))}" } else { "more" })
+    }
+    Shift {
+        name: u.name.clone(), index, gap, p: if used < 2.0 { 1.0 } else { gamma_above(square / 2.0, (used - 1.0) / 2.0) }
+        unknown: now[bins], missing_before: u.shares[bins + 1], missing_now: now[bins + 1], before: u.shares.clone(), now, labels, middles: (u.middle, middle)
+    }
+}
+
+priv fn drift_of(usual: [Usual], t: Table) -> Drift fails { Error } {
+    if t.rows == 0 || usual.is_empty() { fail .Empty }
+    let shifts: Vec<Shift> = []
+    for u in usual { shifts.push(shift_of(u, t.data(u.name)?)?) }
+    shifts.sort_by { a, b => if a.index > b.index { .Less } else if a.index < b.index { .Greater } else { std.text.cmp(a.name, b.name) } }
+    Drift { shifts, rows_before: usual[0].rows, rows_now: t.rows }
+}
+
+/// Compares new rows with those the model was trained on, column by column. A model keeps up to 50 common values and 20 limits per
+/// column for this. It needs no answers, so it can warn long before the misses are known.
+pub fn Model.drift(m: Model, t: Table) -> Drift fails { Error } {
+    if m.usual.is_empty() { fail .NoMemory }
+    drift_of(m.usual, t)?
+}
+
+/// The same for two tables, without a model.
+pub fn Table.drift(before: Table, now: Table) -> Drift fails { Error } {
+    if before.rows == 0 { fail .Empty }
+    drift_of([usual_of(c.name, c.data) for c in before.columns], now)?
+}
+
+/// Whether the change is both large and more than chance.
+pub fn Shift.is_large(s: Shift) -> bool { s.index > 0.25 && s.p < 0.001 }
+priv fn is_some(s: Shift) -> bool { s.index > 0.1 && s.p < 0.001 }
+
+pub fn Drift.table(d: Drift) -> Table fails { Error } {
+    let out = Table.new()
+    out.put("column", .Texts([.Some(s.name.clone()) for s in d.shifts]))?
+    out.put("index", .Numbers([s.index for s in d.shifts]))?
+    out.put("gap", .Numbers([s.gap for s in d.shifts]))?
+    out.put("p", .Numbers([s.p for s in d.shifts]))?
+    out.put("unknown", .Numbers([s.unknown for s in d.shifts]))?
+    out.put("missing before", .Numbers([s.missing_before for s in d.shifts]))?
+    out.put("missing now", .Numbers([s.missing_now for s in d.shifts]))?
+    out
+}
+
+priv fn percent(share: f64) -> str { "${short(.Number(std.f64.round(share * 1000.0) / 10.0))}%" }
+
+/// What changed, in plain words. Empty if nothing did.
+pub fn Drift.notes(d: Drift) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in d.shifts {
+        if s.p >= 0.001 { continue }
+        if s.missing_now > s.missing_before + 0.05 { out.push("${s.name} is missing in ${percent(s.missing_now)} of the rows, before in ${percent(s.missing_before)}.") }
+        // Those with rare values were there before, too.
+        if s.unknown > s.before[s.before.len() - 2] + 0.02 { out.push("${percent(s.unknown)} of the rows have a value in ${s.name} that was unknown or rare in training.") }
+        if !is_some(s) { continue }
+        let much = if s.is_large() { "a lot" } else { "somewhat" }
+        if s.gap == s.gap { out.push("${s.name} has changed $much: the middle went from ${short(.Number(s.middles.0))} to ${short(.Number(s.middles.1))}.") }
+        else {
+            let at: u64 = 0
+            for i in 0..s.now.len() { if std.f64.abs(s.now[i] - s.before[i]) > std.f64.abs(s.now[at] - s.before[at]) { at = i } }
+            out.push("${s.name} has changed $much: ${quoted(s.labels[at])} went from ${percent(s.before[at])} to ${percent(s.now[at])} of the rows.")
+        }
+    }
+    out
+}
+
+/// The shares before and now, side by side for each bin or value.
+priv fn shift_chart(s: Shift) -> Chart {
+    let shown = [i for i in 0..s.now.len() if s.now[i] + s.before[i] > 0.0]
+    // The values that changed most are kept if there are many.
+    if shown.len() > 24 {
+        shown.sort_by { a, b => if std.f64.abs(s.now[a] - s.before[a]) > std.f64.abs(s.now[b] - s.before[b]) { .Less } else if std.f64.abs(s.now[a] - s.before[a]) < std.f64.abs(s.now[b] - s.before[b]) { .Greater } else { a.cmp(b) } }
+        shown.truncate(24)
+        shown.sort_unstable()
+    }
+    let top: f64 = 0.0
+    for i in shown { top = std.f64.max(top, std.f64.max(s.now[i], s.before[i])) }
+    let a = Axis { low: 0.0, ..axis(0.0, 100.0 * top, BOTTOM, TOP) }
+    let body = ""
+    draw_down(a, "% of the rows", mut body)
+    draw_legend(["training", "now"], false, false, mut body)
+    let wide = (RIGHT - LEFT) / shown.len().to_f64()
+    for k in 0..shown.len() {
+        let i = shown[k]
+        for side in 0..2u64 {
+            let share = if side == 0 { s.before[i] } else { s.now[i] }
+            let (x, y) = (LEFT + wide * (k.to_f64() + 0.1 + 0.4 * side.to_f64()), spot(a, 100.0 * share))
+            body.push("<rect x=\"${trim(x)}\" y=\"${trim(y)}\" width=\"${trim(std.f64.max(wide * 0.4 - 1.0, 1.0))}\" height=\"${trim(std.f64.max(BOTTOM - y, 0.5))}\" fill=\"var(--c$side)\"><title>${caption(s.labels[i])}: ${percent(s.before[i])} before, ${percent(s.now[i])} now</title></rect>")
+        }
+        if shown.len() <= 6 { body.push("<text class=\"mid\" x=\"${trim(LEFT + wide * (k.to_f64() + 0.5))}\" y=\"${trim(BOTTOM + 18.0)}\">${escape(clipped(s.labels[i], 14))}</text>") }
+    }
+    if shown.len() > 6 { body.push("<text class=\"mid\" x=\"${trim((LEFT + RIGHT) / 2.0)}\" y=\"${trim(BOTTOM + 18.0)}\">${if s.gap == s.gap { "from low to high" } else { "values" }}</text>") }
+    Chart { title: s.name.clone(), body }
+}
+
+/// One page that says what changed and shows the most changed columns.
+pub fn Drift.html(d: Drift, title: str) -> str fails { Error } {
+    let body = "<p>${d.rows_now} new rows against ${d.rows_before} training rows.</p><h2>In short</h2>"
+    let notes = d.notes()
+    if notes.is_empty() { body.push("<p>Nothing has changed more than chance would explain.</p>") }
+    else {
+        body.push("<ul>")
+        for n in notes { body.push("<li>${escape(clipped(n, 300))}</li>") }
+        body.push("</ul>")
+    }
+    body.push("<h2>Every column</h2><p>An index below 0.1 means little has changed, above 0.25 a lot. p is how often chance alone would do this.</p>${d.table()?.html(1000)}<h2>Before and now</h2><div class=\"grid2\">")
+    for i in 0..std.num.min(d.shifts.len(), 12) { body.push(shift_chart(d.shifts[i]).svg()) }
+    body.push("</div>")
+    page_of(title, body)
+}
+
+priv fn is_sound_usual(u: Usual) -> bool {
+    let n = if u.is_number { u.edges.len() + 1 } else { u.values.len() }
+    if u.rows == 0 || u.shares.len() != n + 2 || !are_finite(u.shares) || !are_finite(u.edges) || !are_rising(u.edges) || !std.f64.is_finite(u.middle) || !are_unique(u.values) { return false }
+    for s in u.shares { if s < 0.0 || s > 1.0 { return false } }
+    true
+}
+
+/// All trials of a search on one page.
+pub fn Board.html(b: Board, title: str) -> str fails { Error } {
+    let shown = b.table()?.with_places()?
+    let body = "<p>${b.trials.len()} ways to learn, the best first. The measure is ${std.text.lower("${b.metric}".replace("Metric.", ""))}, and more is better.</p><div class=\"grid2\" style=\"margin-top:24px\">${board_chart(b).svg()}</div><h2>All of them</h2><p>The spread says how much a score depends on the rows. Ways that are closer than that are as good as each other.</p>${shown.html(1000)}"
+    page_of(title, body)
+}
+
+priv fn Table.with_places(t: Table) -> Table fails { Error } {
+    let out = Table.new()
+    out.put("place", .Numbers([(r + 1).to_f64() for r in 0..t.rows]))?
+    for c in t.columns { add(mut out, c.name, c.data.clone())? }
+    out
+}
+
+/// One dot per way for the mean score and a line from the worst to the best fold.
+priv fn board_chart(b: Board) -> Chart {
+    let shown = [i for i in 0..b.trials.len() if !b.trials[i].scores.is_empty() && b.trials[i].rows == b.trials[0].rows]
+    let rows = std.num.min(shown.len(), 25)
+    let (least, most) = (std.f64.INFINITY, -std.f64.INFINITY)
+    for i in shown[0..rows] { for s in b.trials[i].scores {
+        least = std.f64.min(least, s)
+        most = std.f64.max(most, s)
+    } }
+    let a = snug(least, most, 60.0, 600.0)
+    let bottom = 64.0 + 22.0 * rows.to_f64()
+    let body = "<text x=\"16\" y=\"46\">place, and the scores of all folds</text>"
+    for t in ticks(a) { body.push("<line class=\"grid\" x1=\"${trim(spot(a, t))}\" x2=\"${trim(spot(a, t))}\" y1=\"56\" y2=\"${trim(bottom)}\"/><text class=\"mid\" x=\"${trim(spot(a, t))}\" y=\"${trim(bottom + 18.0)}\">${label(t)}</text>") }
+    for i in 0..rows {
+        let y = 72.0 + 22.0 * i.to_f64()
+        let s = sorted(b.trials[shown[i]].scores)
+        body.push("<text class=\"end\" x=\"40\" y=\"${trim(y + 4.0)}\">${i + 1}</text><line x1=\"${trim(spot(a, s[0]))}\" x2=\"${trim(spot(a, s[s.len() - 1]))}\" y1=\"${trim(y)}\" y2=\"${trim(y)}\" stroke=\"var(--c1)\" stroke-width=\"3\" stroke-linecap=\"round\" opacity=\"0.5\"/><circle class=\"dot\" cx=\"${trim(spot(a, b.trials[shown[i]].score))}\" cy=\"${trim(y)}\" r=\"6\" fill=\"var(--c1)\"><title>${escape(clipped("${told(b.trials[shown[i]].way.learner)}", 200))}: ${short(.Number(b.trials[shown[i]].score))}</title></circle>")
+    }
+    Chart { title: "The best ways", body, height: bottom + 32.0 }
+}
+
+/// The rows on the two directions in which they differ most, colored by group. Groups that overlap here may still be
+/// apart in other directions.
+pub fn Clusters.chart(c: Clusters, t: Table) -> Chart fails { Error } {
+    let features = features_of(c.recipe)
+    let flat = find_axes(t, features, 2, .Standard)?.apply(t)?
+    flat.put("cluster", .Texts([.Some("${k}") for k in c.predict(t)?]))?
+    Chart { title: "${c.sizes.len()} clusters on two axes", ..flat.scatter("axis 1", "axis 2", "cluster")? }
+}

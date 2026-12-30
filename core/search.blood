@@ -184,9 +184,12 @@ priv fn ranked_trials(trials: [Trial], move of: Vec<u64>) -> Vec<u64> {
     of
 }
 
+/// As one would write it, such as `Tree { depth: 3, leaf: 1 }`.
+priv fn told(l: Learner) -> str { "$l".replace("Learner.", "") }
+
 pub fn Board.table(b: Board) -> Table fails { Error } {
     let out = Table.new()
-    out.put("learner", .Texts([.Some("${t.way.learner}") for t in b.trials]))?
+    out.put("learner", .Texts([.Some(told(t.way.learner)) for t in b.trials]))?
     out.put("score", .Numbers([t.score for t in b.trials]))?
     // How much it depends on the rows.
     out.put("spread", .Numbers([deviation(t.scores) for t in b.trials]))?
@@ -195,16 +198,23 @@ pub fn Board.table(b: Board) -> Table fails { Error } {
 }
 
 /// The place between `low` and `high`, where doubling is as far everywhere.
-priv fn within(low: f64, high: f64, at: f64) -> f64 { std.f64.exp(std.f64.ln(low) + (std.f64.ln(high) - std.f64.ln(low)) * at) }
+priv fn within(low: f64, high: f64, at: f64) -> f64 { rounded(std.f64.exp(std.f64.ln(low) + (std.f64.ln(high) - std.f64.ln(low)) * at)) }
 
-priv fn whole_within(low: f64, high: f64, at: f64) -> u64 { std.f64.round(within(low, high, at)).to_u64() }
+/// Two digits are as fine as an option needs, and easy to read.
+priv fn rounded(x: f64) -> f64 {
+    if x == 0.0 { return x }
+    let unit = std.f64.pow(10.0, 1.0 - std.f64.floor(std.f64.log10(std.f64.abs(x))))
+    std.f64.round(x * unit) / unit
+}
+
+priv fn whole_within(low: f64, high: f64, at: f64) -> u64 { std.f64.round(std.f64.exp(std.f64.ln(low) + (std.f64.ln(high) - std.f64.ln(low)) * at)).to_u64() }
 
 /// A learner of the same kind with other options. Each number from 0 to 1 sets one of them within a usual range.
 priv fn learner_at(l: Learner, u: [f64]) -> Learner {
     match l {
         .Line { .. } => .Line { alpha: within(0.001, 1000.0, u[0]) }
-        .Lasso { .. } => .Lasso { alpha: within(0.0001, 10.0, u[0]), mix: u[1] }
-        .Huber { .. } => .Huber { alpha: within(0.00001, 10.0, u[0]), reach: 1.05 + 1.95 * u[1] }
+        .Lasso { .. } => .Lasso { alpha: within(0.0001, 10.0, u[0]), mix: rounded(u[1]) }
+        .Huber { .. } => .Huber { alpha: within(0.00001, 10.0, u[0]), reach: rounded(1.05 + 1.95 * u[1]) }
         .Quantile { share, .. } => .Quantile { share, alpha: within(0.00001, 1.0, u[0]) }
         .Logistic { .. } => .Logistic { alpha: within(0.001, 1000.0, u[0]) }
         .Neighbors { .. } => .Neighbors { count: whole_within(1.0, 60.0, u[0]) }
@@ -213,7 +223,7 @@ priv fn learner_at(l: Learner, u: [f64]) -> Learner {
         .Boost { .. } => .Boost { rounds: whole_within(30.0, 400.0, u[0]), rate: within(0.02, 0.3, u[1]), depth: whole_within(2.0, 7.0, u[2]), leaf: whole_within(1.0, 50.0, u[3]) }
         .Binned { bins, patience, hold, seed, l1, .. } => .Binned {
             rounds: whole_within(30.0, 600.0, u[0]), rate: within(0.02, 0.3, u[1]), leaves: whole_within(4.0, 80.0, u[2]), depth: 0, leaf: whole_within(5.0, 80.0, u[3])
-            bins, l1, l2: within(0.001, 30.0, u[4]), rows: 0.5 + 0.5 * u[5], columns: 0.4 + 0.6 * u[6], patience, hold, seed
+            bins, l1, l2: within(0.001, 30.0, u[4]), rows: rounded(0.5 + 0.5 * u[5]), columns: rounded(0.4 + 0.6 * u[6]), patience, hold, seed
         }
     }
 }
@@ -326,7 +336,7 @@ priv fn contest(t: Table, o: AutoMl, run: (Table, [Fold], [Training], [(u64, u64
         if used.len() > 1 {
             let models: Vec<Model> = []
             for k in used { models.push(train(known, parts[k])?) }
-            let model = Model { target: o.target.clone(), classes: models[0].classes.clone(), recipe: models[0].recipe.clone(), fitted: .Blended { parts: models.clone(), weights: [weights[k] for k in used] } }
+            let model = Model { target: o.target.clone(), classes: models[0].classes.clone(), recipe: models[0].recipe.clone(), usual: models[0].usual.clone(), fitted: .Blended { parts: models.clone(), weights: [weights[k] for k in used] } }
             return Contest { board, model }
         }
         return Contest { board, model: train(known, parts[used[0]])? }

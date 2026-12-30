@@ -273,7 +273,7 @@ pub fn Table.bars(t: Table, names: str, sizes: str) -> Chart fails { Error } {
         let left = if v[r] < 0.0 { zero - length } else { zero }
         let color = if v[r] < 0.0 { "--c1" } else { "--c0" }
         out.push("<text class=\"end\" x=\"168\" y=\"${trim(y + 13.0)}\">${escape(shown)}</text><rect x=\"${trim(left)}\" y=\"${trim(y)}\" width=\"${trim(std.f64.max(length, 1.0))}\" height=\"18\" rx=\"3\" fill=\"var($color)\"><title>${caption(name)}: ${short(.Number(v[r]))}</title></rect>")
-        if v[r] < 0.0 { out.push("<text class=\"end\" x=\"${trim(left - 6.0)}\" y=\"${trim(y + 13.0)}\">${label(v[r])}</text>") }
+        if v[r] < 0.0 { out.push("<text x=\"${trim(zero + 6.0)}\" y=\"${trim(y + 13.0)}\">${label(v[r])}</text>") }
         else { out.push("<text x=\"${trim(zero + length + 6.0)}\" y=\"${trim(y + 13.0)}\">${label(v[r])}</text>") }
     }
     out.push("<line class=\"grid\" x1=\"${trim(zero)}\" x2=\"${trim(zero)}\" y1=\"56\" y2=\"${trim(62.0 + 26.0 * rows.len().to_f64())}\"/>")

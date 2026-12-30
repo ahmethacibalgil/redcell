@@ -1,0 +1,41 @@
+namespace redcell
+
+test "any number of cores finds the same clusters" {
+    let homes = many_homes(20000, 3)?
+    let o = Clustering { features: ["size", "age"], count: 5, tries: 2, seed: 4 }
+    let alone = find_clusters(homes, o)?
+    provide { std.tasks.PoolTasks } {
+        let wide = find_clusters_wide(homes, o)?
+        assert wide.spread == alone.spread && wide.sizes == alone.sizes
+        assert wide.predict(homes)? == alone.predict(homes)?
+    }
+    let total: u64 = 0
+    for n in alone.sizes { total += n }
+    assert total == 20000
+}
+
+test "a join on whole numbers is the same as one on their texts" {
+    let state: u64 = 9
+    for round in 0..60u64 {
+        let (rows, keys) = (1 + below(mut state, 40), 1 + below(mut state, 12))
+        let mine: Vec<f64> = [if below(mut state, 9) == 0 { std.f64.NAN } else { below(mut state, 14).to_f64() - 3.0 } for _ in 0..rows]
+        // Every third table has keys twice.
+        let theirs: Vec<f64> = [if below(mut state, 20) == 0 { std.f64.NAN } else if round % 3 == 0 { below(mut state, 12).to_f64() - 3.0 } else { (keys - i).to_f64() - 3.0 } for i in 0..keys]
+        let (a, b) = (Table.new(), Table.new())
+        a.put("n", .Numbers(mine.clone()))?
+        a.put("s", .Texts([as_key(x) for x in mine]))?
+        a.put("row", .Numbers([i.to_f64() for i in 0..rows]))?
+        b.put("n", .Numbers(theirs.clone()))?
+        b.put("s", .Texts([as_key(x) for x in theirs]))?
+        b.put("value", .Numbers([i.to_f64() * 0.5 for i in 0..keys]))?
+        let ways: Vec<Join> = [.Both, .Left, .All]
+        for way in ways {
+            let one = a.select(["n", "row"])?.join(b.select(["n", "value"])?, ["n"], way)?
+            let two = a.select(["s", "row"])?.join(b.select(["s", "value"])?, ["s"], way)?
+            assert one.rows == two.rows
+            for r in 0..one.rows { for name in ["row", "value"] { assert one.cell(name, r)?.text() == two.cell(name, r)?.text() } }
+        }
+    }
+}
+
+priv fn as_key(v: f64) -> Option<str> { if v == v { .Some("k$v") } else { .None } }

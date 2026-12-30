@@ -25,7 +25,9 @@ const HEAD_BYTES: u64 = 25
 
 /// The table as bytes for `open_table`.
 pub fn Table.to_bytes(t: Table, o: TableWriter) -> Vec<u8> {
-    let body = std.bytes.Bytes.with_capacity(64 + t.rows * t.columns.len() * 8)
+    let body = std.bytes.Bytes.with_capacity(HEAD_BYTES + 64 + t.rows * t.columns.len() * 8)
+    // The head comes first, but what it says about the body is only known at the end.
+    if !o.is_packed { for _ in 0..HEAD_BYTES { body.push_byte(0) } }
     body.push_u64_le(t.rows)
     body.push_u64_le(t.columns.len())
     for c in t.columns {
@@ -55,13 +57,25 @@ pub fn Table.to_bytes(t: Table, o: TableWriter) -> Vec<u8> {
             }
         }
     }
-    let kept = if o.is_packed { std.compress.zstd.compress(body.view_of()) } else { body.into_vec() }
+    if !o.is_packed {
+        let out = body.into_vec()
+        let head = head_of(out[HEAD_BYTES..], false)
+        for i in 0..HEAD_BYTES { out[i] = head[i] }
+        return out
+    }
+    let kept = std.compress.zstd.compress(body.view_of())
     let out = std.bytes.Bytes.with_capacity(HEAD_BYTES + kept.len())
+    out.push_bytes(head_of(kept, true))
+    out.push_bytes(kept)
+    out.into_vec()
+}
+
+priv fn head_of(kept: [u8], is_packed: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HEAD_BYTES)
     out.push_str(MARK)
-    out.push_byte(if o.is_packed { 1 } else { 0 })
+    out.push_byte(if is_packed { 1 } else { 0 })
     out.push_u64_le(kept.len())
     out.push_u64_le(std.hash.xxh64(kept, 0))
-    out.push_bytes(kept)
     out.into_vec()
 }
 

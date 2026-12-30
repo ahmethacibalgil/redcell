@@ -1,7 +1,7 @@
 """Writes bench.csv (100,000 invented rows, or as many as asked for) and times pandas and scikit-learn on it.
 Development only: python tools/bench.py [rows]"""
 import os, sys, time, numpy as np, pandas as pd
-from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.linear_model import ElasticNet, HuberRegressor, LogisticRegression, QuantileRegressor, Ridge
 from sklearn.ensemble import GradientBoostingClassifier, HistGradientBoostingClassifier, HistGradientBoostingRegressor, RandomForestClassifier
 from sklearn.preprocessing import StandardScaler, OneHotEncoder
 from sklearn.compose import make_column_transformer
@@ -39,6 +39,33 @@ lap("binned boost, all cores", lambda: model(HistGradientBoostingClassifier(earl
 lap("binned boost for amounts", lambda: make_pipeline(make_column_transformer((StandardScaler(), ["b", "c"]), (OneHotEncoder(), ["city", "label"])), HistGradientBoostingRegressor(early_stopping=False)).fit(t[X[1:] + ["label"]], t.a))
 from threadpoolctl import threadpool_limits
 with threadpool_limits(1): lap("binned boost, one core", lambda: model(HistGradientBoostingClassifier(early_stopping=False)).fit(t[X], t.label))
+def amounts(m): return make_pipeline(make_column_transformer((StandardScaler(), ["b", "c"]), (OneHotEncoder(), ["city", "label"])), m)
+Y = X[1:] + ["label"]
+lap("elastic net", lambda: amounts(ElasticNet(0.01, l1_ratio=0.5)).fit(t[Y], t.a))
+lap("huber", lambda: amounts(HuberRegressor()).fit(t[Y], t.a))
+lap("quantile, 10000 rows", lambda: amounts(QuantileRegressor(quantile=0.9, alpha=0)).fit(s[Y], s.a))
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from sklearn.ensemble import IsolationForest
+from sklearn.model_selection import GridSearchCV
+from scipy import stats
+N = ["a", "b", "c"]
+from threadpoolctl import threadpool_limits
+def clusters(): make_pipeline(StandardScaler(), KMeans(8, n_init=3)).fit(t[N])
+def clusters_alone():
+    with threadpool_limits(1): clusters()
+lap("clusters, all cores", clusters)
+lap("clusters, one core", clusters_alone)
+lap("main axes", lambda: make_pipeline(StandardScaler(), PCA(2)).fit(t[N]))
+lap("odd rows", lambda: IsolationForest(n_estimators=100).fit(t[N]).score_samples(t[N]))
+lap("windows", lambda: (t.a.rolling(50).mean(), t.a.rolling(50).max(), t.a.ewm(alpha=0.1).mean()))
+def by_group(): g = t.groupby("city").a; return g.rank(), g.shift(1), g.transform("mean")
+lap("windows by group", by_group)
+lap("tests of two groups", lambda: (stats.ttest_ind(t.a, t.b, equal_var=False), stats.mannwhitneyu(t.a, t.b)))
+def tuning():
+    GridSearchCV(model(HistGradientBoostingClassifier(max_iter=50, early_stopping=False)), {"histgradientboostingclassifier__max_leaf_nodes": [7, 15, 31], "histgradientboostingclassifier__learning_rate": [0.05, 0.1]}, n_jobs=-1).fit(s[X], s.label)
+    GridSearchCV(model(LogisticRegression()), {"logisticregression__C": [0.1, 1, 10]}, n_jobs=-1).fit(s[X], s.label)
+lap("tuning, 9 ways, 5 folds", tuning)
 fit = model(RandomForestClassifier(100, n_jobs=1)).fit(s[X], s.label)
 lap("forest answers", lambda: fit.predict(t[X]))
 lap("logistic, 4 classes", lambda: make_pipeline(StandardScaler(), LogisticRegression()).fit(t[["a", "b", "c"]], t.city))

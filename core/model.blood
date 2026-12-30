@@ -62,6 +62,8 @@ pub struct Training {
     @std.Json(omit_empty) priv curves: Vec<Curve> = []
     /// How far off it was on rows it did not see, going up.
     @std.Json(omit_empty) priv misses: Vec<f64> = []
+    /// What the columns looked like in training, for `drift`.
+    @std.Json(omit_empty) priv usual: Vec<Usual> = []
 }
 
 /// The classes in the order of `raw`. `True` counts as `true` and `1.50` as `1.5`.
@@ -69,7 +71,7 @@ pub fn Model.classes(m: Model) -> Vec<str> { m.classes.clone() }
 pub fn Model.target(m: Model) -> str { m.target.clone() }
 
 /// What every learner needs before it starts.
-priv struct Start { classes: Vec<str>, recipe: Recipe, x: Matrix, goal: Goal, held: Option<(Matrix, Vec<f64>)> }
+priv struct Start { classes: Vec<str>, recipe: Recipe, x: Matrix, goal: Goal, held: Option<(Matrix, Vec<f64>)>, usual: Vec<Usual> }
 
 priv fn started(t: Table, o: Training) -> Start fails { Error } {
     let known = t.drop_missing([o.target.clone()])?
@@ -113,7 +115,9 @@ priv fn started(t: Table, o: Training) -> Start fails { Error } {
     let x = recipe.apply(part)?
     hide_targets(part, recipe, o.steps, goal, mut x)?
     let held: Option<(Matrix, Vec<f64>)> = if late.is_empty() { .None } else { .Some((recipe.apply(known.take(late)?)?, y[0..late.len()].to_vec())) }
-    Start { classes, recipe, x, goal, held }
+    let usual: Vec<Usual> = []
+    for name in looked_at(recipe) { usual.push(usual_of(name, known.data(name)?)) }
+    Start { classes, recipe, x, goal, held, usual }
 }
 
 /// How often a row of each class counts, so that all classes count the same and the rows count once on average.
@@ -175,7 +179,7 @@ pub fn train(t: Table, o: Training) -> Model fails { Error } {
         .Binned { .. } => .Boosted(fit_binned(s.x, s.goal, s.held, plan_of(o.learner)?) { mut parts, c => for part in mut parts { do_chore(mut part, c, s.classes.is_empty()) } })
         .Forest { trees, depth, leaf, seed } => .Trees(grow_forest(s.x, s.goal, trees, forest_growth(s, trees, depth, leaf, seed)?))
     }
-    Model { target: o.target.clone(), classes: s.classes.clone(), recipe: s.recipe.clone(), fitted }
+    Model { target: o.target.clone(), classes: s.classes.clone(), recipe: s.recipe.clone(), usual: s.usual.clone(), fitted }
 }
 
 priv fn plan_of(l: Learner) -> Plan fails { Error } {
@@ -200,12 +204,12 @@ pub fn train_wide(t: Table, o: Training) -> Model needs { std.tasks.Tasks } fail
         let s = started(t, o)?
         let is_even = s.classes.is_empty()
         let fitted = fit_binned(s.x, s.goal, s.held, p) { mut parts, c => std.tasks.par_for_chunks_mut(mut parts, 1) { _, mut few => do_chore(mut few[0], c, is_even) } }
-        return Model { target: o.target.clone(), classes: s.classes.clone(), recipe: s.recipe.clone(), fitted: .Boosted(move fitted) }
+        return Model { target: o.target.clone(), classes: s.classes.clone(), recipe: s.recipe.clone(), usual: s.usual.clone(), fitted: .Boosted(move fitted) }
     }
     let .Forest { trees, depth, leaf, seed } = o.learner else { return train(t, o)? }
     let s = started(t, o)?
     let g = forest_growth(s, trees, depth, leaf, seed)?
-    Model { target: o.target.clone(), classes: s.classes.clone(), recipe: s.recipe.clone(), fitted: .Trees(grow_forest_wide(s.x, s.goal, trees, g)) }
+    Model { target: o.target.clone(), classes: s.classes.clone(), recipe: s.recipe.clone(), usual: s.usual.clone(), fitted: .Trees(grow_forest_wide(s.x, s.goal, trees, g)) }
 }
 
 /// The place of each row's class in `classes`.
@@ -401,6 +405,7 @@ priv fn is_sound(m: Model) -> bool {
     for c in m.classes { if plain(.Text(c.clone())) != c { return false } }
     let is_boosted = m.fitted is .Boosted(_)
     for r in m.recipe.rules { if !is_sound_rule(r) || (r.keeps_gaps.is_some() && !is_boosted) { return false } }
+    for u in m.usual { if !is_sound_usual(u) { return false } }
     if !are_sound_curves(m) || !are_finite(m.misses) || !are_rising(m.misses) { return false }
     let width = m.recipe.width()
     let answers = std.num.max(m.classes.len(), 1)

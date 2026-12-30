@@ -247,7 +247,10 @@ priv fn finish_rule(mut rule: Rule, move v: Vec<f64>, moves: [Move], scale: Scal
         rule.moves.push(move known)
     }
     let (shift, width) = match scale {
-        .Standard => (mean(v), spread(v))
+        .Standard => {
+            let m = mean(v)
+            (m, spread_around(v, m))
+        }
         .Range => {
             let least = quantile(v, 0.0)
             (least, quantile(v, 1.0) - least)
@@ -255,6 +258,22 @@ priv fn finish_rule(mut rule: Rule, move v: Vec<f64>, moves: [Move], scale: Scal
         .Keep => (0.0f64, 1.0f64)
     }
     set_scale(mut rule, shift, width)?
+}
+
+/// The rule for a column of numbers without steps.
+priv fn plain_rule(name: str, v: [f64], scale: Scale) -> Rule fails { Error } {
+    let own = finite_only(v)
+    // A column without a single number teaches nothing.
+    if own.is_empty() { fail .Empty }
+    let has_gaps = own.len() < v.len()
+    if has_gaps { for r in 0..v.len() { if std.f64.is_infinite(v[r]) { fail .NonFinite { row: r } } } }
+    let rule = Rule { name: name.clone(), is_number: true, fill: 0.0, shift: 0.0, scale: 1.0, values: [] }
+    put_in_place(mut own, 0, own.len(), (own.len() - 1) / 2)
+    rule.fill = quantile_placed(own, 0.5)
+    // The order does not matter to any of these.
+    for _ in own.len()..v.len() { own.push(rule.fill) }
+    finish_rule(mut rule, move own, [], scale)?
+    rule
 }
 
 /// `points` numbers at even places among the sorted ones, from the lowest to the highest.
@@ -282,6 +301,7 @@ priv fn set_scale(mut rule: Rule, shift: f64, width: f64) fails { Error } {
 /// The rules for a column that has steps. `goal` is what the model is to learn, for `Target`.
 priv fn learn_steps(t: Table, name: str, scale: Scale, steps: [(str, Step)], goal: Goal) -> Vec<Rule> fails { Error } {
     let d = t.data(name)?
+    if steps_for(steps, name).is_empty() { if d is .Numbers(v) { return [plain_rule(name, v, scale)?] } }
     let out: Vec<Rule> = []
     let moves: Vec<Move> = []
     let base = Rule { name: name.clone(), is_number: d is .Numbers(_), fill: 0.0, shift: 0.0, scale: 1.0, values: [] }

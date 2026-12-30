@@ -56,6 +56,37 @@ test "no text gets out of the report on amounts" {
     }
 }
 
+/// Another table with the same names, most of it changed.
+priv fn changed_table(p: str) -> Table fails { Error } {
+    let t = Table.new()
+    t.put(p, .Texts([if i < 30 { .Some("new$p") } else { .None } for i in 0..60u64]))?
+    t.put("n$p", .Numbers([100.0 + i.to_f64() for i in 0..60u64]))?
+    t
+}
+
+priv fn learnable(p: str) -> Table fails { Error } {
+    let t = Table.new()
+    t.put(p, .Texts([.Some(if i % 3 == 0 { p.clone() } else { "b" }) for i in 0..40u64]))?
+    t.put("n$p", .Numbers([(i * 7 % 40).to_f64() for i in 0..40u64]))?
+    t.put("y$p", .Texts([.Some(if i % 3 == 0 || i * 7 % 40 > 30 { "is$p" } else { "not$p" }) for i in 0..40u64]))?
+    t
+}
+
+priv fn clusters_page(p: str) -> str fails { Error } {
+    let t = learnable(p)?
+    page(p, [find_clusters(t, Clustering { count: 2 })?.chart(t)?])
+}
+
+priv fn model_page(p: str) -> str fails { Error } {
+    let t = learnable(p)?
+    train(t, Training { target: "y$p", learner: .Tree { depth: 3 } })?.insight(t, p)?
+}
+
+priv fn board_page(p: str) -> str fails { Error } {
+    let t = learnable(p)?
+    tune(t, [Training { target: "y$p", learner: .Tree { depth: 3 } }, Training { target: "y$p", learner: .Logistic {} }], Search { folds: Folds { count: 2 } })?.html(p)?
+}
+
 /// Every drawing and page there is, with `p` as title, column name and cell.
 priv fn drawings(p: str) -> Vec<str> fails { Error } {
     let t = Table.new()
@@ -65,6 +96,7 @@ priv fn drawings(p: str) -> Vec<str> fails { Error } {
     [
         t.html(9), t.scatter(n, n, p)?.svg(), t.histogram(n)?.svg(), t.boxes(n, p)?.svg(), t.value_counts(p)?.bars(p, "count")?.svg(),
         t.lines(n, [n.clone()])?.svg(), page(p, [t.histogram(n)?]), t.profile(p)?,
+        t.drift(changed_table(p)?)?.html(p)?, clusters_page(p)?, model_page(p)?, board_page(p)?
     ]
 }
 

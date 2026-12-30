@@ -21,20 +21,52 @@ pub struct Clusters {
     pub sizes: Vec<u64>
 }
 
+/// The squared distance of every row to `centre`.
+priv fn far_from(x: Columns, centre: [f64], mut out: [f64]) {
+    for i in 0..out.len() { out[i] = 0.0 }
+    for c in 0..x.cols { add_squares(x.data[c * x.rows..(c + 1) * x.rows], centre[c], mut out) }
+}
+
+@inline priv fn add_squares(v: [f64], m: f64, mut to: [f64]) {
+    if v.len() != to.len() { return }
+    for i in 0..to.len() { to[i] += (v[i] - m) * (v[i] - m) }
+}
+
+@inline priv fn keep_lower(v: [f64], mut to: [f64]) {
+    if v.len() != to.len() { return }
+    for i in 0..to.len() { to[i] = if v[i] < to[i] { v[i] } else { to[i] } }
+}
+
+/// The sum of the lower one of each pair.
+priv fn sum_of_lower(a: [f64], b: [f64]) -> f64 {
+    let sum: simd<f64, 4> = std.simd.f64x4.splat(0.0)
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while n - i >= 4 {
+        sum = sum + std.simd.f64x4.min(std.simd.f64x4.load_slice(a, i), std.simd.f64x4.load_slice(b, i))
+        i += 4
+    }
+    let total: f64 = std.simd.f64x4.reduce_add(sum)
+    while i < n {
+        total += std.f64.min(a[i], b[i])
+        i += 1
+    }
+    total
+}
+
 /// Starts at `count` rows that lie far apart, drawn by their squared distance to those already chosen (k-means++).
-priv fn far_rows(x: Matrix, count: u64, mut state: u64) -> Matrix {
+priv fn far_rows(x: Columns, count: u64, mut state: u64) -> Matrix {
     // A few draws per centre, of which the best one counts.
     let draws = 2 + std.f64.ln(count.to_f64()).to_u64()
-    let first = below(mut state, x.rows)
-    let data: Vec<f64> = []
-    for v in x.row(first) { data.push(v) }
-    let far = [distance(x.row(r), x.row(first)) for r in 0..x.rows]
+    let data = row_across(x, below(mut state, x.rows))
+    let far: Vec<f64> = Vec.filled(x.rows, 0.0)
+    far_from(x, data, mut far)
+    let (now, kept): (Vec<f64>, Vec<f64>) = (Vec.filled(x.rows, 0.0), Vec.filled(x.rows, 0.0))
     for _ in 1..count {
-        let total: f64 = 0.0
-        for d in far { total += d }
+        let total = sum_of_lower(far, far)
         let best: (f64, u64) = (std.f64.INFINITY, 0)
         for _ in 0..draws {
-            let left = next(mut state).to_f64() / 18446744073709551616.0 * total
+            let left = part_of_one(mut state) * total
             let pick = x.rows - 1
             for r in 0..x.rows {
                 left -= far[r]
@@ -43,15 +75,20 @@ priv fn far_rows(x: Matrix, count: u64, mut state: u64) -> Matrix {
                     break
                 }
             }
-            let sum: f64 = 0.0
-            for r in 0..x.rows { sum += std.f64.min(far[r], distance(x.row(r), x.row(pick))) }
-            if sum < best.0 { best = (sum, pick) }
+            far_from(x, row_across(x, pick), mut now)
+            let sum = sum_of_lower(far, now)
+            if sum < best.0 {
+                best = (sum, pick)
+                std.mem.swap(mut now, mut kept)
+            }
         }
-        for v in x.row(best.1) { data.push(v) }
-        for r in 0..x.rows { far[r] = std.f64.min(far[r], distance(x.row(r), x.row(best.1))) }
+        for v in row_across(x, best.1) { data.push(v) }
+        keep_lower(kept, mut far)
     }
     Matrix { rows: count, cols: x.cols, data }
 }
+
+priv fn row_across(x: Columns, r: u64) -> Vec<f64> { [x.data[c * x.rows + r] for c in 0..x.cols] }
 
 @inline priv fn distance(a: [f64], b: [f64]) -> f64 {
     let sum: f64 = 0.0
@@ -69,128 +106,165 @@ priv fn far_rows(x: Matrix, count: u64, mut state: u64) -> Matrix {
     best
 }
 
-/// Moves the centres until no row changes its group (Lloyd's method). Bounds on the distances, as Hamerly found
-/// them, spare most of the comparisons. Gives the group of each row and the squared distances added up.
-priv fn settle(x: Matrix, mut centres: Matrix) -> (Vec<u64>, f64) {
-    let (n, p, count) = (x.rows, x.cols, centres.rows)
-    let of_row: Vec<u64> = Vec.filled(n, 0)
-    // The own centre is no farther than `near`, and no other one nearer than `others`.
-    let (near, others): (Vec<f64>, Vec<f64>) = (Vec.filled(n, 0.0), Vec.filled(n, 0.0))
-    let (sums, sizes): (Vec<f64>, Vec<f64>) = (Vec.filled(count * p, 0.0), Vec.filled(count, 0.0))
-    for r in 0..n {
-        let (k, a, b) = two_nearest(x.row(r), centres)
-        of_row[r] = k
-        near[r] = a
-        others[r] = b
-        sizes[k] += 1.0
-        for i in 0..p { sums[k * p + i] += x.data[r * p + i] }
+/// Some rows in a line, from the row `from` on. Every core works on its own.
+priv struct Herd {
+    from: u64
+    /// The group of each row, as a number that vectors can hold, and the squared distance to its centre.
+    who: Vec<f64>, near: Vec<f64>
+    /// The columns of each group added up, and how many rows it has.
+    sums: Vec<f64>, sizes: Vec<f64>
+}
+
+/// Its size does not depend on the cores, so that any number of them gives the same clusters.
+priv const HERD: u64 = 8192
+
+/// Finds the nearest centre of each row, then adds up the rows of each centre.
+priv fn gather_herd(mut h: Herd, x: Columns, centres: Matrix) {
+    let (size, p) = (h.who.len(), x.cols)
+    let i: u64 = 0
+    while size - i >= 8 {
+        let (near, more_near): (simd<f64, 4>, simd<f64, 4>) = (std.simd.f64x4.splat(std.f64.INFINITY), std.simd.f64x4.splat(std.f64.INFINITY))
+        let (who, more_who): (simd<f64, 4>, simd<f64, 4>) = (std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0))
+        for k in 0..centres.rows {
+            let (far, more_far): (simd<f64, 4>, simd<f64, 4>) = (std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0))
+            for c in 0..p {
+                let m: simd<f64, 4> = std.simd.f64x4.splat(centres.data[k * p + c])
+                let (a, b) = (std.simd.f64x4.load_slice(x.data, c * x.rows + h.from + i) - m, std.simd.f64x4.load_slice(x.data, c * x.rows + h.from + i + 4) - m)
+                far = std.simd.f64x4.fma(a, a, far)
+                more_far = std.simd.f64x4.fma(b, b, more_far)
+            }
+            let which: simd<f64, 4> = std.simd.f64x4.splat(k.to_f64())
+            who = std.simd.f64x4.select(far < near, which, who)
+            more_who = std.simd.f64x4.select(more_far < more_near, which, more_who)
+            near = std.simd.f64x4.min(near, far)
+            more_near = std.simd.f64x4.min(more_near, more_far)
+        }
+        std.simd.f64x4.store_slice(near, mut h.near, i)
+        std.simd.f64x4.store_slice(more_near, mut h.near, i + 4)
+        std.simd.f64x4.store_slice(who, mut h.who, i)
+        std.simd.f64x4.store_slice(more_who, mut h.who, i + 4)
+        i += 8
     }
+    while i < size {
+        h.near[i] = std.f64.INFINITY
+        for k in 0..centres.rows {
+            let far: f64 = 0.0
+            for c in 0..p {
+                let gap = x.data[c * x.rows + h.from + i] - centres.data[k * p + c]
+                far += gap * gap
+            }
+            if far < h.near[i] {
+                h.near[i] = far
+                h.who[i] = k.to_f64()
+            }
+        }
+        i += 1
+    }
+    for i in 0..h.sums.len() { h.sums[i] = 0.0 }
+    for i in 0..h.sizes.len() { h.sizes[i] = 0.0 }
+    // Neighbours are often in the same group. Four sums of each keep them from waiting for one another.
+    let places: Vec<u64> = Vec.with_capacity(size)
+    for q in 0..size { places.push(h.who[q].to_u64() * 4 + q % 4) }
+    let sums: Vec<f64> = Vec.filled(centres.rows * 4, 0.0)
+    for k in places { sums[k] += 1.0 }
+    for k in 0..sums.len() { h.sizes[k / 4] += sums[k] }
+    for c in 0..p {
+        for k in 0..sums.len() { sums[k] = 0.0 }
+        let v = x.data[c * x.rows + h.from..c * x.rows + h.from + size]
+        for q in 0..size { sums[places[q]] += v[q] }
+        for k in 0..sums.len() { h.sums[k / 4 * p + c] += sums[k] }
+    }
+}
+
+/// Moves the centres to the means of their rows until they hardly move (Lloyd's method). Gives the size of each group
+/// and the squared distances added up. `each` calls `gather_herd` on every herd.
+priv fn settle(x: Columns, mut centres: Matrix, each: (mut [Herd], Matrix) -> ()) -> (Vec<u64>, f64) {
+    let (p, count) = (x.cols, centres.rows)
+    let herds: Vec<Herd> = []
+    let from: u64 = 0
+    while from < x.rows {
+        let size = std.num.min(HERD, x.rows - from)
+        herds.push(Herd { from, who: Vec.filled(size, 0.0), near: Vec.filled(size, 0.0), sums: Vec.filled(count * p, 0.0), sizes: Vec.filled(count, 0.0) })
+        from += size
+    }
+    // The centres have settled when they move by less than this, as in scikit-learn.
+    let still: f64 = 0.0
+    for c in 0..p { still += 0.0001 * std.f64.pow(spread(x.data[c * x.rows..(c + 1) * x.rows]), 2.0) / p.to_f64() }
+    each(mut herds, centres)
     for _ in 0..300u64 {
+        let (sums, sizes): (Vec<f64>, Vec<f64>) = (Vec.filled(count * p, 0.0), Vec.filled(count, 0.0))
+        for h in herds {
+            for i in 0..sums.len() { sums[i] += h.sums[i] }
+            for k in 0..count { sizes[k] += h.sizes[k] }
+        }
         // A group that lost all its rows starts again at the row farthest from its centre.
         for k in 0..count {
             if sizes[k] > 0.0 { continue }
-            let far: u64 = 0
-            for r in 1..n { if near[r] > near[far] && sizes[of_row[r]] > 1.0 { far = r } }
-            if sizes[of_row[far]] <= 1.0 { continue }
-            let old = of_row[far]
-            for i in 0..p {
-                sums[old * p + i] -= x.data[far * p + i]
-                sums[k * p + i] = x.data[far * p + i]
+            let (which, far): (u64, u64) = (0, 0)
+            for q in 0..herds.len() { for i in 0..herds[q].near.len() {
+                if herds[q].near[i] > herds[which].near[far] {
+                    which = q
+                    far = i
+                }
+            } }
+            let old = herds[which].who[far].to_u64()
+            if sizes[old] <= 1.0 || herds[which].near[far] <= 0.0 { continue }
+            let row = row_across(x, herds[which].from + far)
+            for c in 0..p {
+                sums[old * p + c] -= row[c]
+                sums[k * p + c] = row[c]
             }
             sizes[old] -= 1.0
             sizes[k] = 1.0
-            of_row[far] = k
-            near[far] = 0.0
-            others[far] = 0.0
+            herds[which].who[far] = k.to_f64()
+            herds[which].near[far] = 0.0
         }
-        let moves: Vec<f64> = []
-        for k in 0..count {
-            let moved_by: f64 = 0.0
-            for i in 0..p {
-                let to = if sizes[k] > 0.0 { sums[k * p + i] / sizes[k] } else { centres.data[k * p + i] }
-                moved_by += (to - centres.data[k * p + i]) * (to - centres.data[k * p + i])
-                centres.data[k * p + i] = to
-            }
-            moves.push(std.f64.sqrt(moved_by))
-        }
-        let (first, second, farthest): (f64, f64, u64) = (0.0, 0.0, 0)
-        for k in 0..count {
-            if moves[k] > first {
-                second = first
-                first = moves[k]
-                farthest = k
-            } else if moves[k] > second { second = moves[k] }
-        }
-        if first == 0.0 { break }
-        // Half the way to the next centre: a row within that is surely in the right group.
-        let halves: Vec<f64> = []
-        for k in 0..count {
-            let least = std.f64.INFINITY
-            for q in 0..count { if q != k { least = std.f64.min(least, distance(centres.row(k), centres.row(q))) } }
-            halves.push(std.f64.sqrt(least) / 2.0)
-        }
-        let changed: u64 = 0
-        for r in 0..n {
-            let k = of_row[r]
-            near[r] += moves[k]
-            others[r] -= if k == farthest { second } else { first }
-            // Rounding must not make a bound look better than it is.
-            let safe = std.f64.max(halves[k], others[r]) * (1.0 - 1e-12)
-            if near[r] <= safe { continue }
-            near[r] = std.f64.sqrt(distance(x.row(r), centres.row(k)))
-            if near[r] <= safe { continue }
-            let (to, a, b) = two_nearest(x.row(r), centres)
-            near[r] = a
-            others[r] = b
-            if to == k { continue }
-            changed += 1
-            of_row[r] = to
-            sizes[k] -= 1.0
-            sizes[to] += 1.0
-            for i in 0..p {
-                sums[k * p + i] -= x.data[r * p + i]
-                sums[to * p + i] += x.data[r * p + i]
-            }
-        }
-        if changed == 0 { break }
+        let moved_by: f64 = 0.0
+        for k in 0..count { for c in 0..p {
+            if sizes[k] == 0.0 { continue }
+            let to = sums[k * p + c] / sizes[k]
+            moved_by += (to - centres.data[k * p + c]) * (to - centres.data[k * p + c])
+            centres.data[k * p + c] = to
+        } }
+        each(mut herds, centres)
+        if moved_by <= still { break }
     }
+    let sizes: Vec<u64> = Vec.filled(count, 0)
     let total: f64 = 0.0
-    for r in 0..n { total += distance(x.row(r), centres.row(of_row[r])) }
-    (of_row, total)
-}
-
-/// The nearest centre, how far it is, and how far the next one is.
-priv fn two_nearest(row: [f64], centres: Matrix) -> (u64, f64, f64) {
-    let (k, a, b): (u64, f64, f64) = (0, std.f64.INFINITY, std.f64.INFINITY)
-    for q in 0..centres.rows {
-        let d = distance(row, centres.row(q))
-        if d < a {
-            b = a
-            a = d
-            k = q
-        } else if d < b { b = d }
+    for h in herds {
+        for k in 0..count { sizes[k] += h.sizes[k].to_u64() }
+        total += sum_of_lower(h.near, h.near)
     }
-    (k, std.f64.sqrt(a), std.f64.sqrt(b))
+    (sizes, total)
 }
 
 /// Divides the rows into `count` groups of similar rows (k-means). More groups always fit better: compare
 /// `silhouette` to choose how many. Gaps count as the middle value.
 pub fn find_clusters(t: Table, o: Clustering) -> Clusters fails { Error } {
+    clusters_by(t, o) { mut herds, centres, x => for h in mut herds { gather_herd(mut h, x, centres) } }?
+}
+
+/// The same clusters as `find_clusters` gives, found on all cores. The caller provides the threads, for example with
+/// `provide { std.tasks.PoolTasks }`.
+pub fn find_clusters_wide(t: Table, o: Clustering) -> Clusters needs { std.tasks.Tasks } fails { Error } {
+    clusters_by(t, o) { mut herds, centres, x => std.tasks.par_for_chunks_mut(mut herds, 1) { _, mut few => gather_herd(mut few[0], x, centres) } }?
+}
+
+priv fn clusters_by(t: Table, o: Clustering, each: (mut [Herd], Matrix, Columns) -> ()) -> Clusters fails { Error } {
     if o.count == 0 || o.count > t.rows { fail .BadOption { name: "count" } }
     if o.tries == 0 { fail .BadOption { name: "tries" } }
     let recipe = Recipe.learn(t, if o.features.is_empty() { t.names() } else { o.features.clone() }, o.scale)?
-    let x = recipe.apply(t)?
+    let x = columns_of(recipe.apply(t)?)
     if x.rows > MOST_NUMBERS / o.count { fail .TooLarge { most: MOST_NUMBERS } }
     let state = o.seed
     let best = Clusters { recipe, centres: Matrix { rows: 0, cols: x.cols, data: [] }, spread: std.f64.INFINITY, sizes: [] }
     for _ in 0..o.tries {
         let centres = far_rows(x, o.count, mut state)
-        let (of_row, total) = settle(x, mut centres)
+        let (sizes, total) = settle(x, mut centres) { mut herds, now => each(mut herds, now, x) }
         if total < best.spread || best.sizes.is_empty() {
             best.centres = move centres
             best.spread = total
-            best.sizes = Vec.filled(o.count, 0)
-            for k in of_row { best.sizes[k] += 1 }
+            best.sizes = move sizes
         }
     }
     best

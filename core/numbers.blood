@@ -19,6 +19,7 @@ priv fn sorted(v: [f64]) -> Vec<f64> {
 
 /// NaN when there are no numbers, as for all of these.
 pub fn mean(v: [f64]) -> f64 {
+    if v.len() >= 16 { if quick_mean(v) is .Some(m) { return m } }
     let n: u64 = 0
     // Neumaier's sum: `lost` gathers the digits that each addition drops, so that small numbers survive beside large ones.
     let (total, lost): (f64, f64) = (0.0, 0.0)
@@ -46,6 +47,40 @@ pub fn mean(v: [f64]) -> f64 {
     small
 }
 
+/// The mean if all numbers are finite, not all the same and not too large to add up. Neumaier's sum on eight lanes.
+priv fn quick_mean(v: [f64]) -> Option<f64> {
+    let is_flat = for x in v { if x != v[0] { break false } } else { true }
+    if is_flat { return .None }
+    let none: simd<f64, 4> = std.simd.f64x4.splat(0.0)
+    let (total, lost, more, more_lost) = (none, none, none, none)
+    let i: u64 = 0
+    while v.len() - i >= 8 {
+        let (x, y) = (std.simd.f64x4.load_slice(v, i), std.simd.f64x4.load_slice(v, i + 4))
+        let (a, b) = (total + x, more + y)
+        lost = lost + std.simd.f64x4.select(std.simd.f64x4.abs(total) < std.simd.f64x4.abs(x), (x - a) + total, (total - a) + x)
+        more_lost = more_lost + std.simd.f64x4.select(std.simd.f64x4.abs(more) < std.simd.f64x4.abs(y), (y - b) + more, (more - b) + y)
+        total = a
+        more = b
+        i += 8
+    }
+    let (sum, rest): (f64, f64) = (0.0, std.simd.f64x4.reduce_add(lost + more_lost))
+    let parts = [std.simd.f64x4.lane(total, 0), std.simd.f64x4.lane(total, 1), std.simd.f64x4.lane(total, 2), std.simd.f64x4.lane(total, 3), std.simd.f64x4.lane(more, 0), std.simd.f64x4.lane(more, 1), std.simd.f64x4.lane(more, 2), std.simd.f64x4.lane(more, 3)]
+    for p in parts { add_exactly(p, mut sum, mut rest) }
+    while i < v.len() {
+        add_exactly(v[i], mut sum, mut rest)
+        i += 1
+    }
+    let out = (sum + rest) / v.len().to_f64()
+    if std.f64.is_finite(out) { .Some(out) } else { .None }
+}
+
+/// Adds `x` to `sum`, and to `rest` the digits that this drops.
+@inline priv fn add_exactly(x: f64, mut sum: f64, mut rest: f64) {
+    let to = sum + x
+    rest += if std.f64.abs(sum) >= std.f64.abs(x) { (sum - to) + x } else { (x - to) + sum }
+    sum = to
+}
+
 /// The sum of the distances to the mean, each to this power.
 priv fn moment(v: [f64], power: u64) -> f64 {
     let m = mean(v)
@@ -65,7 +100,35 @@ priv fn moment(v: [f64], power: u64) -> f64 {
 /// The root of the mean squared distance to the mean, measured in units of the largest distance, so that no square
 /// is too large or too small to hold.
 priv fn spread(v: [f64]) -> f64 {
-    let m = mean(v)
+    spread_around(v, mean(v))
+}
+
+/// `spread` for numbers whose mean is known.
+priv fn spread_around(v: [f64], m: f64) -> f64 {
+    if v.len() >= 16 && std.f64.is_finite(m) {
+        let (middle, far): (simd<f64, 4>, simd<f64, 4>) = (std.simd.f64x4.splat(m), std.simd.f64x4.splat(0.0))
+        let whole = v.len() / 4 * 4
+        let i: u64 = 0
+        while i < whole {
+            far = std.simd.f64x4.max(far, std.simd.f64x4.abs(std.simd.f64x4.load_slice(v, i) - middle))
+            i += 4
+        }
+        let unit = std.simd.f64x4.reduce_max(far)
+        for x in v[whole..] { unit = std.f64.max(unit, std.f64.abs(x - m)) }
+        if unit > 0.0 && std.f64.is_finite(unit) {
+            let (sum, size): (simd<f64, 4>, simd<f64, 4>) = (std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(unit))
+            i = 0
+            while i < whole {
+                let part = (std.simd.f64x4.load_slice(v, i) - middle) / size
+                sum = std.simd.f64x4.fma(part, part, sum)
+                i += 4
+            }
+            let total: f64 = std.simd.f64x4.reduce_add(sum)
+            for x in v[whole..] { total += (x - m) / unit * ((x - m) / unit) }
+            // A gap would have made the sum one, too.
+            if std.f64.is_finite(total) { return unit * std.f64.sqrt(total / v.len().to_f64()) }
+        }
+    }
     let (unit, n): (f64, f64) = (0.0, 0.0)
     for x in v {
         if x != x { continue }

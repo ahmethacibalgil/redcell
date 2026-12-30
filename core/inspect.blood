@@ -84,7 +84,13 @@ priv fn letters(s: str) -> u64 {
 priv fn short(c: Cell) -> str {
     let .Number(x) = c else { return c.text().replace("\n", " ") }
     let size = std.f64.abs(x)
-    if size == 0.0 || size >= 1e15 || size < 1e-4 { return number_text(x) }
+    if size == 0.0 || size != size || std.f64.is_infinite(size) { return number_text(x) }
+    if size >= 1e15 || size < 1e-4 {
+        let power = std.f64.floor(std.f64.log10(size))
+        // In two steps, as one power of ten could be too small to divide by.
+        let lead = x / std.f64.pow(10.0, std.f64.floor(power / 2.0)) / std.f64.pow(10.0, power - std.f64.floor(power / 2.0))
+        return "${number_text(std.f64.round(lead * 100.0) / 100.0)}e${number_text(power)}"
+    }
     let scale: f64 = 1.0
     while size * scale < 1e5 { scale *= 10.0 }
     number_text(std.f64.round(x * scale) / scale)

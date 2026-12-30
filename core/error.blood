@@ -33,6 +33,8 @@ namespace redcell
     WrongTask
     /// The model does not know yet how far it misses.
     NoMargins
+    /// The model was saved by a version that did not remember its training rows.
+    NoMemory
     /// This text is no saved model, or it was changed.
     BadModel
     /// These bytes are no saved table, or they were changed.
@@ -63,6 +65,7 @@ pub fn Error.message(e: Error) -> str {
         .TooWide { weights } => "the model would need $weights weights, too many for this learner"
         .WrongTask => "this does not fit the task: amounts and classes need different calls and learners"
         .NoMargins => "the model does not know yet how far it misses; call learn_margins first"
+        .NoMemory => "the model does not remember what its training rows looked like"
         .BadModel => "this is not a saved model, or it was changed"
         .BadTable => "this is not a saved table, or it was changed"
         .TooLarge { most } => "the input is over the limit of $most"

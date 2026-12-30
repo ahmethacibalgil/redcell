@@ -51,6 +51,35 @@ pub fn main() -> u8 fails { redcell.Error, std.sys.IoError } {
         start = lap("binned boost for amounts", start)?
         let _ = redcell.train(t, redcell.Training { target: "label", learner: .Binned {} })?
         start = lap("binned boost, one core", start)?
+        let _ = redcell.train(t, redcell.Training { target: "a", features: ["b", "c", "city", "label"], learner: .Lasso { alpha: 0.01, mix: 0.5 } })?
+        start = lap("elastic net", start)?
+        let _ = redcell.train(t, redcell.Training { target: "a", features: ["b", "c", "city", "label"], learner: .Huber {} })?
+        start = lap("huber", start)?
+        let _ = redcell.train(small, redcell.Training { target: "a", features: ["b", "c", "city", "label"], learner: .Quantile { share: 0.9 } })?
+        start = lap("quantile, 10000 rows", start)?
+        let _ = redcell.find_clusters_wide(t, redcell.Clustering { features: ["a", "b", "c"], count: 8, tries: 3 })?
+        start = lap("clusters, all cores", start)?
+        let _ = redcell.find_clusters(t, redcell.Clustering { features: ["a", "b", "c"], count: 8, tries: 3 })?
+        start = lap("clusters, one core", start)?
+        let _ = redcell.find_axes(t, ["a", "b", "c"], 2, .Standard)?
+        start = lap("main axes", start)?
+        let _ = redcell.find_odd(t, ["a", "b", "c"], 100, 0)?.scores(t)?
+        start = lap("odd rows", start)?
+        let only = t.select(["a"])?
+        let _ = only.rolling("a", .Mean, redcell.Window { size: 50 })?
+        let _ = only.rolling("a", .Most, redcell.Window { size: 50 })?
+        let _ = only.smooth("a", 0.1, [])?
+        start = lap("windows", start)?
+        let _ = t.rank("a", ["city"])?.lag("a", 1, ["city"])?.group_value("a", .Mean, ["city"])?
+        start = lap("windows by group", start)?
+        let _ = redcell.welch(t.numbers("a")?, t.numbers("b")?)?
+        let _ = redcell.mann_whitney(t.numbers("a")?, t.numbers("b")?)?
+        start = lap("tests of two groups", start)?
+        let tried: Vec<redcell.Training> = []
+        for leaves in [7u64, 15, 31] { for rate in [0.05f64, 0.1] { tried.push(redcell.Training { target: "label", learner: .Binned { rounds: 50, leaves, rate } }) } }
+        for alpha in [0.1f64, 1.0, 10.0] { tried.push(redcell.Training { target: "label", learner: .Logistic { alpha } }) }
+        let _ = redcell.tune_wide(small, tried, redcell.Search {})?
+        start = lap("tuning, 9 ways, 5 folds", start)?
         let forest = redcell.train(small, redcell.Training { target: "label", learner: .Forest { trees: 100 } })?
         start = std.perf.now_ns()
         let _ = forest.predict(t)?

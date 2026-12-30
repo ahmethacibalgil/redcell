@@ -69,20 +69,23 @@ priv enum Chore {
 /// A node as the rows left out of its tree see it. A leaf has `left` 0.
 @derive(Copy) priv struct Ask { feature: u64, bin: u64, gaps_left: bool, left: u64 }
 
+/// All numbers, or one out of each of `most` equal parts if there are more. Gaps are left out.
+priv fn some_of(v: [f64], most: u64, seed: u64) -> Vec<f64> {
+    if v.len() <= most { return present(v) }
+    let out: Vec<f64> = []
+    let state = seed
+    for i in 0..most {
+        let (from, to) = (i * v.len() / most, (i + 1) * v.len() / most)
+        let x = v[from + below(mut state, to - from)]
+        if x == x { out.push(x) }
+    }
+    out
+}
+
 /// Where the bins of a feature end. A number lies in the first bin whose edge is not below it.
 priv fn edges_for(v: [f64], bins: u64, seed: u64) -> Vec<f64> {
-    let known: Vec<f64> = []
-    if v.len() > SAMPLE {
-        // One row out of each of so many equal parts.
-        let state = seed
-        for i in 0..SAMPLE {
-            let (from, to) = (i * v.len() / SAMPLE, (i + 1) * v.len() / SAMPLE)
-            let x = v[from + below(mut state, to - from)]
-            if x == x { known.push(x) }
-        }
-    } else { for x in v { if x == x { known.push(x) } } }
-    if known.is_empty() { return [] }
-    let s = sorted(known)
+    let s = sorted(some_of(v, SAMPLE, seed))
+    if s.is_empty() { return [] }
     let own: Vec<f64> = [s[0]]
     for x in s { if x != own[own.len() - 1] { own.push(x) } }
     let out: Vec<f64> = []

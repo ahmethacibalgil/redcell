@@ -1,0 +1,199 @@
+/// Why a model says what it says.
+namespace redcell
+
+/// How much worse the model does on `t` when the values of one column are mixed up between the rows: the columns that it
+/// relies on come first. Use rows that it was not trained on. Of two columns that say the same,
+/// both can look useless, as the other one still tells. `loss` is in the unit of `by`, the mean of `repeats` draws.
+pub fn Model.importance(m: Model, t: Table, by: Metric, repeats: u64, seed: u64) -> Table fails { Error } {
+    if repeats == 0 { fail .BadOption { name: "repeats" } }
+    let known = t.drop_missing([m.target.clone()])?
+    let whole = m.measure(known, by)?
+    let features = m.features()
+    let state = seed
+    let (losses, spreads): (Vec<f64>, Vec<f64>) = ([], [])
+    for name in features {
+        let own: Vec<f64> = []
+        for _ in 0..repeats {
+            let mixed = known.select([name.clone()])?.take(shuffled(known.rows, next(mut state)))?
+            let other = known.clone()
+            other.columns[column_at(known, name)?].data = mixed.columns[0].data.clone()
+            own.push(whole - m.measure(other, by)?)
+        }
+        losses.push(mean(own))
+        spreads.push(if repeats > 1 { deviation(own) } else { 0.0 })
+    }
+    let out = Table.new()
+    out.put("column", .Texts([.Some(n.clone()) for n in features]))?
+    out.put("loss", .Numbers(losses))?
+    out.put("spread", .Numbers(spreads))?
+    out.sort([("loss", .Down)])?
+}
+
+/// The columns that the model looks at. A joined model looks at those of all its parts.
+pub fn Model.features(m: Model) -> Vec<str> {
+    let .Blended { parts, .. } = m.fitted else { return looked_at(m.recipe) }
+    let out: Vec<str> = []
+    for p in parts { for n in looked_at(p.recipe) { if !out.contains(n) { out.push(n.clone()) } } }
+    out
+}
+
+/// The columns that the rules read, with those they multiply by or fill from.
+priv fn looked_at(r: Recipe) -> Vec<str> {
+    let out = features_of(r)
+    for rule in r.rules {
+        if rule.source is .Times { other, .. } { if !out.contains(other) { out.push(other.clone()) } }
+        if rule.fills is .Some(f) { if !out.contains(f.other) { out.push(f.other.clone()) } }
+    }
+    out
+}
+
+/// What the model says on average if every row had this value in the column `name`: one row for each of up to `points`
+/// values, and one column of answers, or one per class. It shows the shape of what was learned. Values
+/// that hardly go with the rest of a row can mislead.
+pub fn Model.partial(m: Model, t: Table, name: str, points: u64) -> Table fails { Error } {
+    if points < 2 || points > 1000 { fail .BadOption { name: "points" } }
+    if !m.features().contains(name) { fail .NoColumn { name: name.clone() } }
+    let d = t.data(name)?
+    let cells: Vec<Cell> = []
+    if d is .Numbers(v) {
+        let s = sorted(finite(v))
+        if s.is_empty() { fail .Empty }
+        let own: Vec<f64> = []
+        // Even shares of the rows, so that the points lie where the rows are.
+        for i in 0..points {
+            let x = quantile_sorted(s, i.to_f64() / (points - 1).to_f64())
+            if own.is_empty() || x > own[own.len() - 1] { own.push(x) }
+        }
+        for x in own { cells.push(.Number(x)) }
+    } else { for c in counted(d) { if cells.len() < points { cells.push(c.0.clone()) } } }
+    if cells.is_empty() { fail .Empty }
+    let width = std.num.max(m.classes.len(), 1)
+    let answers: Vec<Vec<f64>> = [[] for _ in 0..width]
+    let same = t.clone()
+    let at = column_at(t, name)?
+    for c in cells {
+        same.columns[at].data = match c {
+            .Number(x) => .Numbers(Vec.filled(t.rows, x))
+            .Text(x) => .Texts([.Some(x.clone()) for _ in 0..t.rows])
+            .Flag(x) => .Flags(Vec.filled(t.rows, .Some(x)))
+            .Missing => fail .Empty
+        }
+        let said = m.raw(same)?
+        for k in 0..width { answers[k].push(mean([said.at(r, k) for r in 0..said.rows])) }
+    }
+    let out = Table.new()
+    out.put(name, match d {
+        .Numbers(_) => .Numbers([if c is .Number(x) { x } else { std.f64.NAN } for c in cells])
+        .Texts(_) => .Texts([if c is .Text(x) { .Some(x.clone()) } else { .None } for c in cells])
+        .Flags(_) => .Flags([if c is .Flag(x) { .Some(x) } else { .None } for c in cells])
+    })?
+    if m.classes.is_empty() { add(mut out, "answer", .Numbers(answers[0].clone()))? } else { for k in 0..width { add(mut out, m.classes[k], .Numbers(answers[k].clone()))? } }
+    out
+}
+
+/// Divides the credit for each answer fairly between the columns (Shapley values), row by row, in the order of
+/// `credited`. Each number says what knowing this column adds, averaged over every order in which
+/// the columns could become known and over the rows of `among`, which stand for not knowing. They add up to the answer less the
+/// mean answer in `among`. Unlike `effects` it does not matter which column a tree happens to ask first. It takes
+/// longer: 50 to 200 rows in `among` are plenty.
+///
+/// `class` names the class, and is empty for amounts. For lines and boosted trees it is in log-odds, for `Tree` and
+/// `Forest` in chances. `Neighbors` and joined models cannot be taken apart like this.
+pub fn Model.credit(m: Model, t: Table, among: Table, class: str) -> Vec<f64> fails { Error } {
+    if m.classes.is_empty() != class.is_empty() { fail .WrongTask }
+    let k = if m.classes.is_empty() { 0 } else { place_of(m.classes, plain(.Text(class.clone())))? }
+    if among.rows == 0 { fail .Empty }
+    let (x, z) = (m.recipe.apply(t)?, m.recipe.apply(among)?)
+    let from = origins(m.recipe)
+    let width = features_of(m.recipe).len()
+    let out: Vec<f64> = Vec.filled(x.rows * width, 0.0)
+    let (line, sign): (u64, f64) = if m.classes.len() > 2 { (k, 1.0) } else { (0, if m.classes.is_empty() || k == 1 { 1.0 } else { -1.0 }) }
+    match m.fitted {
+        .Near { .. } | .Blended { .. } => fail .WrongTask
+        .Lines(l) => {
+            let middle = [mean([z.at(r, i) for r in 0..z.rows]) for i in 0..z.cols]
+            for r in 0..x.rows { for i in 0..x.cols { out[r * width + from[i]] += sign * l.weights.at(line, i) * (x.at(r, i) - middle[i]) } }
+        }
+        .Trees(trees) => for tree in trees { share_credit(tree, x, z, k, 1.0 / trees.len().to_f64(), from, width, mut out) }
+        .Boosted(b) => for i in 0..b.trees.len() { if i % b.base.len() == line { share_credit(b.trees[i], x, z, 0, sign * b.rate, from, width, mut out) } }
+    }
+    for i in 0..out.len() { if !std.f64.is_finite(out[i]) { fail .NonFinite { row: i / width } } }
+    out
+}
+
+/// The columns that `effects` and `credit` give a number each, in their order.
+pub fn Model.credited(m: Model) -> Vec<str> { if m.fitted is .Blended { .. } { [] } else { features_of(m.recipe) } }
+
+/// Whose value a column has on the way down: nobody asked yet, the row's own, or that of the row it is compared with.
+@derive(Copy, Eq) priv enum Side { Open, Own, Other }
+
+/// Adds what one tree gives to the credit of each row. For every pair of rows it walks down all paths that some mix of
+/// the two could take. A leaf then counts for the columns that the mix must take from the row, and against
+/// those that it must not.
+priv fn share_credit(t: Tree, x: Matrix, z: Matrix, k: u64, part: f64, from: [u64], width: u64, mut out: [f64]) {
+    let sides: Vec<Side> = Vec.filled(width, .Open)
+    let asked: Vec<u64> = []
+    let open: Vec<(u64, u64, u64, Side)> = []
+    let scale = part / z.rows.to_f64()
+    for r in 0..x.rows { for q in 0..z.rows {
+        // A node, how many columns were decided above it, and what is decided on the way to it.
+        open.push((0, 0, width, .Open))
+        while open.try_pop() is .Some((start, depth, column, side)) {
+            while asked.len() > depth { if asked.try_pop() is .Some(c) { sides[c] = .Open } }
+            if column < width {
+                sides[column] = side
+                asked.push(column)
+            }
+            let at = start
+            while t.nodes[at].left != 0 {
+                let n = t.nodes[at].feature
+                let own = if goes_left(t.nodes[at], x.at(r, n)) { t.nodes[at].left } else { t.nodes[at].right }
+                let other = if goes_left(t.nodes[at], z.at(q, n)) { t.nodes[at].left } else { t.nodes[at].right }
+                let c = from[n]
+                if own == other || sides[c] == .Own { at = own }
+                else if sides[c] == .Other { at = other }
+                else {
+                    open.push((other, asked.len(), c, .Other))
+                    sides[c] = .Own
+                    asked.push(c)
+                    at = own
+                }
+            }
+            let (mine, theirs) = (0u64, 0u64)
+            for c in asked { if sides[c] == .Own { mine += 1 } else { theirs += 1 } }
+            let value = scale * t.nodes[at].value[k]
+            let (up, down) = (order_share(mine, theirs), order_share(theirs, mine))
+            for c in asked { out[r * width + c] += if sides[c] == .Own { value * up } else { -value * down } }
+        }
+        while asked.try_pop() is .Some(c) { sides[c] = .Open }
+    } }
+}
+
+/// The share of all orders of `a + b` columns in which one certain column of the `a` comes last among them and
+/// before all of the `b`: `(a - 1)! b! / (a + b)!`.
+priv fn order_share(a: u64, b: u64) -> f64 {
+    if a == 0 { return 0.0 }
+    let out = 1.0 / (a + b).to_f64()
+    for i in 1..b + 1 { out *= i.to_f64() / (a - 1 + i).to_f64() }
+    out
+}
+
+/// One page on what the model relies on: how much each column matters, and what the first few do to the answer.
+/// `t` should hold rows that it was not trained on.
+pub fn Model.insight(m: Model, t: Table, title: str) -> str fails { Error } {
+    let known = if t.rows > 2000 { t.sample(2000, 0)? } else { t.clone() }
+    let found = m.importance(known, .Usual, 3, 0)?
+    let body = "<p>Tested on ${known.rows} rows. ${if m.classes.is_empty() { "Explained variance" } else { "Accuracy" }}: ${short(.Number(std.f64.round(m.score(known)? * 1000.0) / 1000.0))}.</p><h2>What it relies on</h2><p>How much worse it does when a column is mixed up between the rows.</p><div class=\"grid2\">"
+    body.push(Chart { title: "Loss without each column", ..found.head(30).bars("column", "loss")? }.svg())
+    body.push("</div><h2>What the columns do</h2><p>The mean answer if every row had this value.</p><div class=\"grid2\">")
+    for r in 0..std.num.min(found.rows, 6) {
+        let name = found.cell("column", r)?.text()
+        let shape = m.partial(known, name, 20)?
+        // Two classes mirror each other, so the second one says it all.
+        let answers: Vec<str> = if m.classes.len() == 2 { [shape.columns[2].name.clone()] } else { [c.name.clone() for c in shape.columns[1..std.num.min(shape.columns.len(), COLORS + 1)]] }
+        let c = if shape.columns[0].data is .Numbers(_) { shape.lines(name, answers)? } else { shape.bars(name, answers[0])? }
+        body.push(Chart { title: "Answer by $name", ..c }.svg())
+    }
+    body.push("</div>")
+    page_of(title, body)
+}

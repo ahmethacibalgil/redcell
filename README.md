@@ -157,20 +157,50 @@ Results are compared with pandas 3.1.2 and scikit-learn 1.10.0 on small tables: 
 
 ## Speed
 
-100,000 rows and 5 columns on one Apple laptop, the median of three runs, `--release` build against pandas and scikit-learn (forest on one core):
+5 columns on one Apple M4 laptop with 10 cores, `--release` build against pandas 3.1.2 and scikit-learn 1.10.0, both measured in turns. Medians of five runs at 100,000 rows and of three at 1,000,000. Where it does not say so, redcell uses one core; Python uses as many as it likes.
 
-| | redcell | Python |
-|---|---|---|
-| read CSV | 17 ms | 10 ms |
-| describe | 25 ms | 6 ms |
-| group | 10 ms | 5 ms |
-| sort | 12 ms | 7 ms |
-| drop repeats | 24 ms | 10 ms |
-| logistic regression | 92 ms | 61 ms |
-| forest of 100 trees, 10,000 rows | 461 ms | 460 ms |
-| the same forest on all 10 cores (`train_wide`) | 84 ms | 117 ms |
+| ms | redcell, 100,000 rows | Python | redcell, 1,000,000 rows | Python |
+|---|---|---|---|---|
+| read CSV | 4.7 | 9.5 | 55.9 | 66.4 |
+| describe | 1.6 | 5.7 | 17.0 | 48.6 |
+| group | 1.6 | 4.7 | 18.7 | 42.0 |
+| sort | 2.9 | 7.3 | 40.6 | 92.4 |
+| drop repeats | 2.8 | 9.9 | 40.3 | 99.6 |
+| value counts | 0.2 | 0.3 | 1.5 | 1.9 |
+| join | 0.6 | 0.9 | 6.8 | 5.5 |
+| join in place (`join_here`) | 0.3 | 0.7 | 3.3 | 5.3 |
+| pivot | 1.2 | 5.4 | 11.4 | 40.6 |
+| melt | 2.8 | 5.4 | 31.0 | 51.0 |
+| correlations | 0.5 | 1.2 | 6.6 | 13.2 |
+| ranked correlations | 5.1 | 23.7 | 66.5 | 326 |
+| write CSV | 21.8 | 74.9 | 327 | 796 |
+| write a table file | 2.2 | 3.1 | 22.3 | 28.2 |
+| read a table file | 1.2 | 2.7 | 10.1 | 23.8 |
+| ridge regression | 9.8 | 19.1 | 106 | 141 |
+| logistic regression | 24.7 | 52.9 | 262 | 642 |
+| forest of 100 trees, 10,000 rows, one core | 166 | 459 | | |
+| the same on all cores (`train_wide`) | 35.2 | 119 | | |
+| gradient boosting, 10,000 rows | 94.8 | 288 | | |
+| `Binned` boosting, all cores | 126 | 382 | 1,028 | 2,239 |
+| `Binned` for amounts, all cores | 88.0 | 289 | 694 | 1,761 |
+| `Binned`, one core | 231 | 373 | 3,036 | 3,793 |
+| elastic net | 12.9 | 17.7 | 142 | 428 |
+| Huber line | 37.0 | 46.7 | 422 | 540 |
+| quantile line, 10,000 rows | 6.8 | 1,662 | | |
+| k-means, all cores | 34.5 | 83.4 | 227 | 605 |
+| k-means, one core | 98.1 | 216 | 641 | 2,172 |
+| main axes (PCA) | 1.1 | 2.3 | 12.1 | 15.3 |
+| odd rows (isolation forest) | 71.1 | 374 | 699 | 3,508 |
+| rolling and smooth means | 1.3 | 2.4 | 14.8 | 26.4 |
+| rank, lag and mean by group | 6.1 | 14.9 | 70.2 | 229 |
+| tests of two groups | 8.3 | 20.6 | 95.0 | 276 |
+| tuning, 9 ways, 5 folds, 10,000 rows | 81.0 | 1,560 | | |
+| answers of a forest | 205 | 693 | 2,670 | 7,621 |
+| logistic regression, 4 classes | 33.6 | 62.5 | 277 | 841 |
 
-Python is faster at the table work and at logistic regression. The forests are about even on one core, and redcell's is faster on all cores. What you get instead is one program of about 1 MB with nothing to install. To measure again, with pandas and scikit-learn installed:
+Two lines need a word. At a million rows the copying `join` is slower than pandas, which lets both tables share their columns; `join_here` does the same without the copy. The quantile line and the tuning are not close because scikit-learn solves the first with a general solver and starts processes for the second.
+
+It is one program with nothing to install. To measure again, with pandas and scikit-learn installed:
 
 ```sh
 python3 tools/bench.py              # writes bench.csv and times Python
@@ -181,11 +211,11 @@ How the main steps grow, medians from `blood bench benchmarks` on the same lapto
 
 | Rows | 100 | 10,000 | 100,000 |
 |---|---|---|---|
-| read CSV, 5 columns | 17 µs | 1.5 ms | 15 ms |
-| mean and median per group | 6 µs | 0.6 ms | 7.3 ms |
-| ridge regression | 18 µs | 2.1 ms | 24 ms |
+| read CSV, 5 columns | 5.4 µs | 314 µs | 3.5 ms |
+| mean and median per group | 2.5 µs | 145 µs | 1.4 ms |
+| ridge regression | 17 µs | 1.1 ms | 9.3 ms |
 
-An HTML report takes 45 µs for 100 tested rows, 0.4 ms for 1000 and 1.8 ms for 5000.
+An HTML report takes 43 µs for 100 tested rows, 336 µs for 1000 and 1.6 ms for 5000.
 
 ## Files from strangers
 

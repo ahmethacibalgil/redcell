@@ -1,0 +1,89 @@
+/// What the main steps cost at three sizes. A benchmark returns 0 if a step fails, and the checksum in the
+/// report shows it.
+namespace benchmarks
+
+/// `rows` invented flats as CSV.
+fn flats_csv(rows: u64) -> str {
+    let out = "town,area,age,price,sold\n"
+    let towns = ["Oba", "Kestel", "Mahmutlar", "Alanya"]
+    for i in 0..rows {
+        // Steps that share no factor with the ranges, so that the columns do not move together.
+        let (area, age) = (35 + i * 7919 % 150, i * 104729 % 40)
+        out.push("${towns[i * 31 % 4]},$area,$age,${area * 1800 - age * 900 + i * 7 % 5000},${if area + i * 13 % 60 > 130 { "yes" } else { "no" }}\n")
+    }
+    out
+}
+
+fn flats(rows: u64) -> redcell.Table fails { redcell.Error } { redcell.parse_csv(std.bytes.of_str(flats_csv(rows)), redcell.CsvReader {})? }
+
+fn parse(rows: u64, mut b: std.perf.Bencher) -> u64 {
+    let text = flats_csv(rows)
+    let good: u64 = 0
+    while b.step() { if (try redcell.parse_csv(std.bytes.of_str(text), redcell.CsvReader {})) is .Ok(t) && t.rows() == rows { good += 1 } }
+    good
+}
+
+fn group(rows: u64, mut b: std.perf.Bencher) -> u64 {
+    let good: u64 = 0
+    let ready = try flats(rows)
+    let .Ok(t) = ready else { return 0 }
+    while b.step() { if (try t.group(["town"], [("price", .Mean), ("area", .Median)])) is .Ok(g) && g.rows() == 4 { good += 1 } }
+    good
+}
+
+fn learn(rows: u64, mut b: std.perf.Bencher) -> u64 {
+    let good: u64 = 0
+    let ready = try flats(rows)
+    let .Ok(t) = ready else { return 0 }
+    while b.step() { if (try redcell.train(t, redcell.Training { target: "price", learner: .Line {} })) is .Ok(_) { good += 1 } }
+    good
+}
+
+/// Questions a trained model about `rows` rows and writes the page.
+fn report(rows: u64, mut b: std.perf.Bencher) -> u64 {
+    let good: u64 = 0
+    let ready = try {
+        let t = flats(rows)?
+        let m = redcell.train(t, redcell.Training { target: "sold", learner: .Tree { depth: 4 } })?
+        (move t, move m)
+    }
+    let .Ok(pair) = ready else { return 0 }
+    while b.step() { if (try { pair.1.exam(pair.0, "yes", "Flats")?.html()? }) is .Ok(page) && page.len() > 10000 { good += 1 } }
+    good
+}
+
+/// Reading CSV, 100 rows.
+pub fn bench_parse_small(mut b: std.perf.Bencher) -> u64 { parse(100, mut b) }
+
+/// Reading CSV, 10000 rows.
+pub fn bench_parse_medium(mut b: std.perf.Bencher) -> u64 { parse(10000, mut b) }
+
+/// Reading CSV, 100000 rows.
+pub fn bench_parse_large(mut b: std.perf.Bencher) -> u64 { parse(100000, mut b) }
+
+/// A mean and a median per town, 100 rows.
+pub fn bench_group_small(mut b: std.perf.Bencher) -> u64 { group(100, mut b) }
+
+/// A mean and a median per town, 10000 rows.
+pub fn bench_group_medium(mut b: std.perf.Bencher) -> u64 { group(10000, mut b) }
+
+/// A mean and a median per town, 100000 rows.
+pub fn bench_group_large(mut b: std.perf.Bencher) -> u64 { group(100000, mut b) }
+
+/// Training a ridge regression, 100 rows.
+pub fn bench_learn_small(mut b: std.perf.Bencher) -> u64 { learn(100, mut b) }
+
+/// Training a ridge regression, 10000 rows.
+pub fn bench_learn_medium(mut b: std.perf.Bencher) -> u64 { learn(10000, mut b) }
+
+/// Training a ridge regression, 100000 rows.
+pub fn bench_learn_large(mut b: std.perf.Bencher) -> u64 { learn(100000, mut b) }
+
+/// The HTML report on classes, 100 rows.
+pub fn bench_report_small(mut b: std.perf.Bencher) -> u64 { report(100, mut b) }
+
+/// The HTML report on classes, 1000 rows.
+pub fn bench_report_medium(mut b: std.perf.Bencher) -> u64 { report(1000, mut b) }
+
+/// The HTML report on classes, 5000 rows.
+pub fn bench_report_large(mut b: std.perf.Bencher) -> u64 { report(5000, mut b) }

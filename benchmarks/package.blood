@@ -1,0 +1,2 @@
+/// Benchmarks for `redcell`: `blood bench benchmarks`. `examples/bench` compares whole steps with Python.
+Package { name: "benchmarks", caps: [.Fs, .Scheduler], deps: [Dep { name: "redcell", caps: [.Fs, .Scheduler] }] }

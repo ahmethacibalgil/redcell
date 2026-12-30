@@ -177,7 +177,7 @@ An HTML report takes 45 µs for 100 tested rows, 0.4 ms for 1000 and 1.8 ms for 
 
 ## Limits
 
-- Everything is held in memory. Only `train_wide` uses more than one core.
+- Everything is held in memory. Only `train_wide` and `read_csv_wide` use more than one core.
 - `read_csv` stops at 100 million cells unless you raise `max_cells`.
 - A scatter plot draws 5000 rows at most and says so in its title. The reports draw every tested row, so test on thousands of rows, not millions.
 - No deep learning, no GPU, no Excel or Parquet.
@@ -185,7 +185,7 @@ An HTML report takes 45 µs for 100 tested rows, 0.4 ms for 1000 and 1.8 ms for 
 - `open_model` takes files up to 256 MB, and `open_model_with` takes a limit of your own.
 - A matrix, a join or a pivot holds at most 250 million numbers. Anything larger is refused with `TooLarge` before memory is taken.
 - It cannot open Python's pickle or joblib files.
-- `Neighbors` compares each row with every training row, and its saved model holds those rows.
+- A saved `Neighbors` model holds all training rows. With many columns it compares each row with nearly all of them.
 - What pushed the model is exact for the model, but it does not tell you what causes what.
 
 ## Development

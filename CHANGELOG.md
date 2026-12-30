@@ -5,6 +5,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Bef
 ## [Unreleased]
 
 ### Added
+- `read_csv_wide` and `parse_csv_wide`: reading on all cores.
 - `csv_with` and `write_csv_with`: another delimiter, and texts that cannot run as formulas.
 - `open_model_with` and `read_model_with`: a limit on the size of a model file, 256 MB by default.
 - `TooLarge` for matrices, joins and pivots that would not fit in memory.

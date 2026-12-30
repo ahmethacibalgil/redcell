@@ -1,0 +1,72 @@
+namespace redcell
+
+/// A CSV text with a bit of everything that the quick ways must leave to the careful one.
+priv fn drawn_csv(mut state: u64, rows: u64) -> str {
+    let trouble = below(mut state, 9)
+    let every = 1 + below(mut state, rows)
+    let line_end = if below(mut state, 3) == 0 { "\r\n" } else { "\n" }
+    let out = "n,code,t,f${line_end}"
+    for r in 0..rows {
+        let n = ["${r}", "-${r}.25", "0.${r}", "1e3", "", " 7", "123456789012345", "-0"][below(mut state, 8)].clone()
+        let t = ["Oba", "", "a longer text than fits", "é", "NA", "x y"][below(mut state, 6)].clone()
+        if r % every == every - 1 {
+            if trouble == 0 { t = "\"with, quotes\"" }
+            if trouble == 1 { n = "word" }
+            if trouble == 2 { n = "0012" }
+            if trouble == 3 { out.push(line_end) }
+            if trouble == 4 { t.push(",extra") }
+            if trouble == 5 { n = "5." }
+            if trouble == 6 { n = "1234567890123456" }
+        }
+        out.push("$n,${r % 90 + 10}.5,$t,${if r % 2 == 0 { "true" } else { "False" }}")
+        if r + 1 < rows || trouble != 7 { out.push(line_end) }
+    }
+    out
+}
+
+test "every way of reading gives the same table or the same error" (seed: u64) {
+    let state = seed
+    let text = drawn_csv(mut state, 60 + below(mut state, 300))
+    let bytes = std.bytes.of_str(text)
+    let o = CsvReader { max_cells: if below(mut state, 4) == 0 { 400 } else { 100000000 } }
+    let odd = ""
+    // Reading in one go starts after the first batch.
+    for batch in [7u64, 50] {
+        let quick = try parse_rows(bytes, o, batch, Part { to: bytes.len() })
+        let careful = try parse_rows(bytes, o, std.u64.MAX, Part { to: bytes.len() })
+        match move quick {
+            .Ok(.Some(t)) => if move careful is .Ok(.Some(u)) { if t.rows != u.rows || t.csv() != u.csv() { odd.push("other cells ") } } else { odd.push("no error ") }
+            // A later row did not fit, so `parse_csv` would start over.
+            .Ok(.None) => {}
+            .Err(e) => if careful.err() != .Some(e) { odd.push("other error ") }
+        }
+    }
+    assert odd == ""
+}
+
+test "all cores read what one core reads" {
+    let odd = ""
+    let state: u64 = 1
+    for _ in 0..60u64 {
+        let text = drawn_csv(mut state, 60 + below(mut state, 300))
+        let bytes = std.bytes.of_str(text)
+        provide { std.tasks.PoolTasks } {
+            if parse_parts(bytes, CsvReader {}, 1 + below(mut state, 40)) is .Some(t) {
+                let u = parse_csv(bytes, CsvReader {})?
+                if t.rows != u.rows || t.csv() != u.csv() { odd = "other cells" }
+            }
+        }
+    }
+    assert odd == ""
+}
+
+test "a large file is read on all cores" {
+    let text = "n,t\n"
+    for r in 0..60000u64 { text.push("${r}.5,a longer text that is no gap ${r % 7}\n") }
+    let bytes = std.bytes.of_str(text)
+    provide { std.tasks.PoolTasks } {
+        let t = parse_parts(bytes, CsvReader {}, 4096) ?? Table.new()
+        assert std.tasks.Tasks.width() < 2 || (t.rows == 60000 && t.cell("n", 59999)? == .Number(59999.5))
+        assert parse_csv_wide(bytes, CsvReader {})?.rows == 60000
+    }
+}

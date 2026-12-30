@@ -13,13 +13,40 @@ pub fn main() -> u8 fails { redcell.Error, std.sys.IoError } {
         start = lap("sort", start)?
         let _ = t.drop_repeats([])?
         start = lap("repeats", start)?
+        let _ = t.value_counts("c")?
+        start = lap("value counts", start)?
+        let side = redcell.Table.new()
+        side.put("c", .Numbers([i.to_f64() for i in 0..1000u64]))?
+        side.put("rate", .Numbers([i.to_f64() * 0.5 for i in 0..1000u64]))?
+        let _ = t.join(side, ["c"], .Both)?
+        start = lap("join", start)?
+        let _ = t.pivot("c", "city", "b", .Mean)?
+        start = lap("pivot", start)?
+        let _ = t.melt(["city", "label"])?
+        start = lap("melt", start)?
+        let _ = t.correlations(.Straight)?
+        start = lap("correlations", start)?
+        let _ = t.correlations(.Ranked)?
+        start = lap("ranked correlations", start)?
+        let _ = t.csv()
+        start = lap("write", start)?
+        let _ = redcell.train(t, redcell.Training { target: "a", features: ["b", "c", "city"], learner: .Line {} })?
+        start = lap("ridge", start)?
         let _ = redcell.train(t, redcell.Training { target: "label", learner: .Logistic {} })?
         start = lap("logistic", start)?
         let small = t.head(10000)
         let _ = redcell.train(small, redcell.Training { target: "label", learner: .Forest { trees: 100 } })?
         start = lap("forest, 10000 rows", start)?
         let _ = redcell.train_wide(small, redcell.Training { target: "label", learner: .Forest { trees: 100 } })?
-        let _ = lap("forest on all cores", start)?
+        start = lap("forest on all cores", start)?
+        let _ = redcell.train(small, redcell.Training { target: "label", learner: .Boost { rounds: 50, depth: 3 } })?
+        start = lap("boost, 10000 rows", start)?
+        let forest = redcell.train(small, redcell.Training { target: "label", learner: .Forest { trees: 100 } })?
+        start = std.perf.now_ns()
+        let _ = forest.predict(t)?
+        start = lap("forest answers", start)?
+        let _ = redcell.train(t, redcell.Training { target: "city", features: ["a", "b", "c"], learner: .Logistic {} })?
+        let _ = lap("logistic, 4 classes", start)?
         0
     }
 }

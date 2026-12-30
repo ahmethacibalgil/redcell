@@ -17,6 +17,11 @@ pub fn read_csv(path: str, o: CsvReader) -> Table needs { std.sys.Fs } fails { E
     parse_csv(std.sys.Fs.read(path)?, o)?
 }
 
+/// `read_csv` on all cores, for files of many megabytes. The table is the same.
+pub fn read_csv_wide(path: str, o: CsvReader) -> Table needs { std.sys.Fs, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    parse_csv_wide(std.sys.Fs.read(path)?, o)?
+}
+
 pub fn write_csv(t: Table, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text(path, t.csv())?
 }
@@ -31,33 +36,144 @@ pub fn parse_csv(bytes: [u8], o: CsvReader) -> Table fails { Error } {
     if o.delimiter == '"' || o.delimiter == '\n' || o.delimiter == '\r' { fail .BadOption { name: "delimiter" } }
     // The first rows nearly always show what kind each column is. If a later row does not fit, start over
     // and look at all rows before choosing.
-    if parse_rows(bytes, o, 16384)? is .Some(t) { return t }
-    parse_rows(bytes, o, std.u64.MAX)? ?? Table.new()
+    if parse_rows(bytes, o, 16384, Part { to: bytes.len() })? is .Some(t) { return t }
+    parse_rows(bytes, o, std.u64.MAX, Part { to: bytes.len() })? ?? Table.new()
 }
+
+/// `parse_csv` on all cores.
+pub fn parse_csv_wide(bytes: [u8], o: CsvReader) -> Table needs { std.tasks.Tasks } fails { Error } {
+    if bytes.len() >= 2000000 { if parse_parts(bytes, o, 4096) is .Some(t) { return t } }
+    // Whatever is unusual about the file, the careful way knows what to do or say.
+    parse_csv(bytes, o)?
+}
+
+/// Rows of a text between two places, which are the starts of rows.
+priv struct Part {
+    from: u64 = 0
+    to: u64
+    /// The rows above, or no columns if there was no header yet.
+    above: Table = Table {}
+}
+
+/// The place after the next line break, if one comes before `to`.
+priv fn after_break(bytes: [u8], from: u64, to: u64) -> Option<u64> {
+    let at = std.bytes.find_byte(bytes, from, to, '\n')
+    if at < to { .Some(at + 1) } else { .None }
+}
+
+/// The `first` lines show the kinds of the columns, then every core reads a share of the rest. `.None` if the text is
+/// short, has quotes or does not fit what the first rows showed.
+priv fn parse_parts(bytes: [u8], o: CsvReader, first: u64) -> Option<Table> needs { std.tasks.Tasks } {
+    let end = bytes.len()
+    let width = std.num.min(std.tasks.Tasks.width(), 16)
+    if width < 2 || !is_quick(o) || std.bytes.find_byte(bytes, 0, end, '"') < end { return .None }
+    if (try std.bytes.validate_utf8(bytes)).is_err() { return .None }
+    let head: u64 = 0
+    for _ in 0..first { head = after_break(bytes, head, end) ?? return .None }
+    let table = ((try parse_rows(bytes, o, 16384, Part { to: head })).ok() ?? .None) ?? return .None
+    if table.rows == 0 || end < head + 200 { return .None }
+    let cuts: Vec<u64> = [head]
+    // The last rows are left out, as reading in one go looks a little ahead.
+    for k in 1..width + 1 {
+        let next = after_break(bytes, std.num.max(head + (end - 100 - head) / width * k, cuts[cuts.len() - 1]), end - 50) ?? return .None
+        cuts.push(next)
+    }
+    let gaps = Gaps.new(o.missing)
+    if gaps.has_number { return .None }
+    let shape = (try table.take([])).ok() ?? return .None
+    let shares = [(cuts[k], cuts[k + 1]) for k in 0..width]
+    let parts = std.tasks.par_map(shares, |s: (u64, u64)| -> Option<Table> { read_share(bytes, o, shape, gaps, s.0, s.1) })
+    let rows = table.rows
+    for p in parts { if p is .Some(t) { rows += t.rows } else { return .None } }
+    if rows > o.max_cells / table.columns.len() { return .None }
+    for c in mut table.columns { c.data.make_room(rows - table.rows + 100) }
+    for p in parts { if p is .Some(t) { table.add_rows(t) } }
+    // Trouble in the last rows is for the careful way too, which can tell the line.
+    (try parse_rows(bytes, o, 16384, Part { from: cuts[width], to: end, above: table })).ok() ?? .None
+}
+
+/// The rows of one share. `.None` unless all of them can be read in one go.
+priv fn read_share(bytes: [u8], o: CsvReader, shape: Table, gaps: Gaps, from: u64, to: u64) -> Option<Table> {
+    let table = shape.clone()
+    let names = table.names()
+    let quick = Quick { cells: [], odd: [] }
+    let at = from
+    while at < to {
+        if at > from && table.rows <= 4096 { for c in mut table.columns { c.data.make_room((to - at) / (at - from) * 4096 / 16 * 17 + 4096) } }
+        let rows = quick.read(bytes, o.delimiter, table, 4096, mut at, to)
+        if rows == 0 || !quick.settle(bytes, rows * names.len(), gaps) || !table.take_quick(bytes, quick.cells[0..rows * names.len()], names, gaps) { return .None }
+    }
+    .Some(table)
+}
+
+/// Adds the rows of a table that has the same columns of the same kinds.
+priv fn Table.add_rows(mut t: Table, other: Table) {
+    for i in 0..t.columns.len() {
+        match move std.mem.replace(mut t.columns[i].data, .Numbers([])) {
+            .Numbers(v) => {
+                if other.columns[i].data is .Numbers(more) { v.append_copy(more) }
+                t.columns[i].data = .Numbers(v)
+            }
+            .Flags(v) => {
+                if other.columns[i].data is .Flags(more) { v.append_copy(more) }
+                t.columns[i].data = .Flags(v)
+            }
+            .Texts(v) => {
+                if other.columns[i].data is .Texts(more) { v.append_cloned(more) }
+                t.columns[i].data = .Texts(v)
+            }
+        }
+    }
+    t.rows += other.rows
+}
+
+/// Whether plain rows can be told from others by looking at single bytes.
+priv fn is_quick(o: CsvReader) -> bool { o.delimiter < 128 && !(o.delimiter >= '-' && o.delimiter <= '9') }
 
 /// Turns `batch` rows at a time into cells, so that little has to be kept and all of it stays close by.
 /// `.None` if a row does not fit the kinds that the first batch showed.
-priv fn parse_rows(bytes: [u8], o: CsvReader, batch: u64) -> Option<Table> fails { Error } {
+priv fn parse_rows(bytes: [u8], o: CsvReader, batch: u64, move part: Part) -> Option<Table> fails { Error } {
     let options = csv.Options { delimiter: o.delimiter }
     // If the whole text is UTF-8 and the delimiter is one letter of it, so is every field.
     let is_checked = o.delimiter < 128 && (try std.bytes.validate_utf8(bytes)).is_ok()
-    let cursor = csv.Cursor.new(csv.bom_len(bytes), 1)
+    let next = std.num.max(part.from, csv.bom_len(bytes))
+    let cursor = csv.Cursor.new(next, 1)
     let spans: Vec<csv.FieldSpan> = []
-    let names: Vec<str> = []
+    let table = part.above
+    let names = table.names()
     let seen = Set.new<str>()
+    for n in names { let _ = seen.insert(n.clone()) }
     let gaps = Gaps.new(o.missing)
-    let table = Table.new()
     // Where each cell of this batch lies in `bytes`, row by row.
     let cells: Vec<Span> = []
     let waiting: u64 = 0
-    let is_first = true
+    let is_first = names.is_empty()
     let after: u64 = 1
-    while true {
+    // Rows that are written plainly can be read in one go, once the kinds of the columns are known.
+    let may_hurry = is_checked && batch != std.u64.MAX && !gaps.has_number && is_quick(o)
+    let is_roomy = false
+    let quick = Quick { cells: [], odd: [] }
+    while next < part.to {
+        if may_hurry && waiting == 0 && table.rows > 0 {
+            let start = next
+            // The rows so far tell about how many will come, so that columns seldom have to move.
+            if !is_roomy && start > 0 { for c in mut table.columns { c.data.make_room(std.num.min(table.rows * ((bytes.len() - start) / start + 1) / 16 * 17, o.max_cells)) } }
+            is_roomy = true
+            while true {
+                let rows = quick.read(bytes, o.delimiter, table, std.num.min(4096, o.max_cells / names.len() - table.rows), mut next, part.to)
+                if rows == 0 { break }
+                if !quick.settle(bytes, rows * names.len(), gaps) || !table.take_quick(bytes, quick.cells[0..rows * names.len()], names, gaps) { return .None }
+                after += rows
+            }
+            if next >= part.to { break }
+            if next != start { cursor = csv.Cursor.new(next, after) }
+        }
         let step = cursor.next_row(bytes, options, mut spans) catch { e => fail .BadCsv { line: line_of(e) } }
         let .Some(row) = step else { break }
         // The reader says where the next record starts, so this one began where the last one ended.
         let line = after
         after = row.line
+        next = row.next
         if row.fields == 0 { continue }
         if is_first {
             for i in 0..spans.len() {
@@ -96,6 +212,157 @@ priv fn Table.take_in(mut t: Table, bytes: [u8], cells: [Span], names: [str], te
         else if !add_cells(mut t.columns[i].data, c, gaps) { return false }
     }
     if !names.is_empty() { t.rows += cells.len() / names.len() }
+    true
+}
+
+/// Rows that were read in one go. A cell of a number column holds the bits of its number, any other its place.
+priv struct Quick {
+    cells: Vec<Span>
+    /// Cells of number columns that are no plain numbers, and their places.
+    odd: Vec<(u64, Span)>
+}
+
+/// How many of the 8 bytes, from the lowest on, are digits. `x` is the bytes with `'0'` taken from each by `^`.
+@inline(always) @overflow(wrap) priv fn digits_in(x: u64) -> u64 {
+    (((x + 0x7676_7676_7676_7676) | x) & 0x8080_8080_8080_8080).trailing_zeros() >> 3
+}
+
+/// The number that the first `n` of the 8 bytes spell, 1 to 8 of them.
+@inline(always) @overflow(wrap) priv fn spelled(x: u64, n: u64) -> u64 {
+    // The digits move to the end, behind zeros. Then pairs, fours and eights of them are joined at once.
+    let a = x << (64 - 8 * n & 63)
+    let b = (a * 10 + (a >> 8)) & 0x00ff_00ff_00ff_00ff
+    let c = (b * 100 + (b >> 16)) & 0x0000_ffff_0000_ffff
+    (c * 10000 + (c >> 32)) & 0xffff_ffff
+}
+
+/// The high bit of each byte that is zero, and maybe of some after the first such byte.
+@inline(always) @overflow(wrap) priv fn zero_bytes(x: u64) -> u64 { (x - 0x0101_0101_0101_0101) & ~x & 0x8080_8080_8080_8080 }
+
+const TENS: [u64; 9] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000]
+
+/// Reads up to `most` rows from `at` on and says how many. Stops before the first row that has a quote, is blank, does
+/// not have one field per column, does not end in a line break, lies at the very end or starts at `to`, and leaves `at`
+/// there.
+@overflow(wrap) priv fn Quick.read(mut q: Quick, bytes: [u8], delimiter: u8, t: Table, most: u64, mut at: u64, to: u64) -> u64 {
+    let width = t.columns.len()
+    if q.cells.len() < most * width { q.cells = Vec.filled(most * width, Span { packed: 0 }) }
+    q.odd.clear()
+    let is_number = [c.data is .Numbers(_) for c in t.columns]
+    let cells: [Span] = q.cells.slice_mut(0, most * width)
+    let ones: u64 = 0x0101_0101_0101_0101
+    let commas = delimiter.to_u64() * ones
+    let i = at
+    let place: u64 = 0
+    for r in 0..most {
+        if i >= to { return r }
+        for c in 0..width {
+            let start = i
+            let is_odd = false
+            if is_number[c] {
+                if i + 24 > bytes.len() { return r }
+                // Signs come in no order that a processor could foresee, so there is no `if` for them.
+                let below: u64 = if bytes[i] == '-' { 1 } else { 0 }
+                i += below
+                let x = std.bytes.load_u64_le(bytes, i) ^ 0x3030_3030_3030_3030
+                let before = digits_in(x)
+                let starts_low = x & 255 == 0
+                let whole = if before == 0 { 0u64 } else { spelled(x, before) }
+                i += before
+                let after: u64 = 0
+                if bytes[i] == '.' {
+                    let y = std.bytes.load_u64_le(bytes, i + 1) ^ 0x3030_3030_3030_3030
+                    after = digits_in(y)
+                    if after > 0 { whole = whole * TENS[after] + spelled(y, after) }
+                    // `5.` is left to the careful way.
+                    if after > 0 { i += 1 + after }
+                }
+                let end = bytes[i]
+                if (end == delimiter || end == '\n' || end == '\r') && before > 0 && before + after <= 15 && (before == 1 || !starts_low) {
+                    let x = if after == 0 { whole.to_f64() } else { whole.to_f64() / POWERS[after] }
+                    cells[place] = Span { packed: x.to_bits() | below << 63 }
+                }
+                else {
+                    is_odd = true
+                    i = start
+                }
+            }
+            if is_odd || !is_number[c] {
+                while true {
+                    if i + 8 > bytes.len() { return r }
+                    let w = std.bytes.load_u64_le(bytes, i)
+                    let stops = zero_bytes(w ^ commas) | zero_bytes(w ^ (ones * 10)) | zero_bytes(w ^ (ones * 13)) | zero_bytes(w ^ (ones * 34))
+                    if stops != 0 {
+                        i += stops.trailing_zeros() >> 3
+                        break
+                    }
+                    i += 8
+                }
+                if bytes[i] == '"' || i - start > MOST_BYTES { return r }
+                let span = Span { packed: start << 26 | i - start << 1 }
+                if is_odd { q.odd.push((place, span)) } else { cells[place] = span }
+            }
+            place += 1
+            let is_last = c + 1 == width
+            let end = bytes[i]
+            if (end == delimiter) == is_last || (i == start && width == 1) { return r }
+            if end == '\r' {
+                if i + 1 >= bytes.len() || bytes[i + 1] != '\n' { return r }
+                i += 1
+            }
+            i += 1
+        }
+        at = i
+    }
+    most
+}
+
+/// Asks for memory for this many more cells.
+priv fn Data.make_room(mut d: Data, more: u64) {
+    match move std.mem.replace(mut d, .Numbers([])) {
+        .Numbers(v) => {
+            v.reserve(more)
+            d = .Numbers(v)
+        }
+        .Flags(v) => {
+            v.reserve(more)
+            d = .Flags(v)
+        }
+        .Texts(v) => {
+            v.reserve(more)
+            d = .Texts(v)
+        }
+    }
+}
+
+/// The longest field that is read in one go.
+const MOST_BYTES: u64 = 65536
+
+/// Looks at those of the first `count` cells that are no plain numbers. False if one of them is neither a number nor missing.
+priv fn Quick.settle(mut q: Quick, bytes: [u8], count: u64, gaps: Gaps) -> bool {
+    for (place, span) in q.odd {
+        if place >= count { break }
+        let c = CellsOf { bytes, cells: [span], width: 1, column: 0 }
+        let x = if c.is_gap(0, gaps) { std.f64.NAN } else { exact_number(c.text(0)) ?? return false }
+        q.cells[place] = Span { packed: x.to_bits() }
+    }
+    true
+}
+
+/// Adds rows that were read in one go. False if a cell does not fit the kind of its column.
+priv fn Table.take_quick(mut t: Table, bytes: [u8], cells: [Span], names: [str], gaps: Gaps) -> bool {
+    let rows = cells.len() / names.len()
+    for i in 0..names.len() {
+        if !(t.columns[i].data is .Numbers(_)) {
+            if !add_cells(mut t.columns[i].data, CellsOf { bytes, cells, width: names.len(), column: i }, gaps) { return false }
+            continue
+        }
+        if move std.mem.replace(mut t.columns[i].data, .Numbers([])) is .Numbers(v) {
+            for r in 0..rows { v.push(std.f64.from_bits(cells[r * names.len() + i].packed)) }
+            t.columns[i].data = .Numbers(v)
+        }
+    }
+    t.rows += rows
     true
 }
 
@@ -216,17 +483,28 @@ priv fn Gaps.new(texts: [str]) -> Gaps {
 
 priv fn CellsOf.len(c: CellsOf) -> u64 { c.cells.len() / c.width }
 
-@inline priv fn CellsOf.span(c: CellsOf, r: u64) -> Span { c.cells[r * c.width + c.column] }
+@inline @overflow(wrap) priv fn CellsOf.span(c: CellsOf, r: u64) -> Span { c.cells[r * c.width + c.column] }
 
 @inline priv fn CellsOf.slice(c: CellsOf, r: u64) -> [u8] from { c } {
     let s = c.span(r)
     c.bytes[s.start()..s.start() + s.len()]
 }
 
+/// The bytes and the length of a field of up to 7 bytes in one number, and the largest number for any other.
+@inline @overflow(wrap) priv fn CellsOf.short_key(c: CellsOf, r: u64) -> u64 {
+    let s = c.span(r)
+    if s.len() > 7 || s.is_escaped() || s.start() + 8 > c.bytes.len() { return std.u64.MAX }
+    let bits = s.len() * 8
+    std.bytes.load_u64_le(c.bytes, s.start()) & ((1 << bits) - 1) | s.len() << 56
+}
+
 /// Every field was found to be UTF-8 when it was read.
 priv fn CellsOf.text(c: CellsOf, r: u64) -> str {
     let s = c.span(r)
-    if !s.is_escaped() { return (try std.text.from_utf8_slice(c.slice(r))).ok() ?? "" }
+    if !s.is_escaped() {
+        if (try std.bytes.to_str_ascii(c.slice(r))).ok() is .Some(text) { return text }
+        return (try std.text.from_utf8_slice(c.slice(r))).ok() ?? ""
+    }
     (try field(c.bytes, csv.FieldSpan { start: s.start(), end: s.start() + s.len(), quoting: .Escaped }, 0)).ok() ?? ""
 }
 
@@ -306,7 +584,19 @@ priv fn add_cells(mut d: Data, c: CellsOf, gaps: Gaps) -> bool {
             d = .Flags(v)
         }
         .Texts(v) => {
-            for r in 0..c.len() { v.push(if c.is_gap(r, gaps) { .None } else { .Some(c.text(r)) }) }
+            // Columns often repeat a few short texts, so the last ones are kept at hand by their bytes.
+            let kept: Vec<(u64, Option<str>)> = Vec.filled(256, (std.u64.MAX, .None))
+            for r in 0..c.len() {
+                let key = c.short_key(r)
+                let slot = mixed(key) & 255
+                if key != std.u64.MAX && kept[slot].0 == key {
+                    v.push(kept[slot].1.clone())
+                    continue
+                }
+                let cell: Option<str> = if c.is_gap(r, gaps) { .None } else { .Some(c.text(r)) }
+                if key != std.u64.MAX { kept[slot] = (key, cell.clone()) }
+                v.push(move cell)
+            }
             d = .Texts(v)
         }
     }

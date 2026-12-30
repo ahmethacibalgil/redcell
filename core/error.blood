@@ -31,6 +31,8 @@ namespace redcell
     TooWide { weights: u64 }
     /// The task does not suit the method, such as text to predict with a line.
     WrongTask
+    /// The model does not know yet how far it misses.
+    NoMargins
     /// This text is no saved model, or it was changed.
     BadModel
     /// These bytes are no saved table, or they were changed.
@@ -60,6 +62,7 @@ pub fn Error.message(e: Error) -> str {
         .Singular => "some columns follow from others, so there is no single answer; a larger alpha helps"
         .TooWide { weights } => "the model would need $weights weights, too many for this learner"
         .WrongTask => "this does not fit the task: amounts and classes need different calls and learners"
+        .NoMargins => "the model does not know yet how far it misses; call learn_margins first"
         .BadModel => "this is not a saved model, or it was changed"
         .BadTable => "this is not a saved table, or it was changed"
         .TooLarge { most } => "the input is over the limit of $most"

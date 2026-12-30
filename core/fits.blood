@@ -1,0 +1,265 @@
+/// Lines that are fitted by other measures than the squared error, and what all lines need to be quick.
+namespace redcell
+
+/// Numbers column by column, so that a column can be worked through without a jump.
+priv struct Columns { rows: u64, cols: u64, data: Vec<f64> }
+
+priv fn columns_of(x: Matrix) -> Columns {
+    let data: Vec<f64> = Vec.filled(x.data.len(), 0.0)
+    for r in 0..x.rows { for c in 0..x.cols { data[c * x.rows + r] = x.data[r * x.cols + c] } }
+    Columns { rows: x.rows, cols: x.cols, data }
+}
+
+priv fn Columns.column(x: Columns, c: u64) -> [f64] { x.data[c * x.rows..(c + 1) * x.rows] }
+
+/// Every row gets a 1 at its end, for the shift.
+priv fn with_shift(move x: Columns) -> Columns {
+    for _ in 0..x.rows { x.data.push(1.0) }
+    x.cols += 1
+    x
+}
+
+/// So many rows stay in the fastest memory for all columns at once.
+priv const BLOCK: u64 = 256
+
+/// The sums of `weights[r] * x[r][i] * x[r][j]` over the rows, for `j` up to `i`. Without weights they count as 1.
+priv fn products_of(x: Columns, weights: [f64]) -> Vec<f64> {
+    let p = x.cols
+    let out: Vec<f64> = Vec.filled(p * p, 0.0)
+    let part: Vec<f64> = Vec.filled(BLOCK, 0.0)
+    let from: u64 = 0
+    while from < x.rows {
+        let to = std.num.min(from + BLOCK, x.rows)
+        for i in 0..p {
+            let own = x.data[i * x.rows + from..i * x.rows + to]
+            if !weights.is_empty() { put_product(own, weights[from..to], mut part.slice_mut(0, to - from)) }
+            let left: [f64] = if weights.is_empty() { own } else { part[0..to - from] }
+            for j in 0..i + 1 { out[i * p + j] += sum_of_products(left, x.data[j * x.rows + from..j * x.rows + to]) }
+        }
+        from = to
+    }
+    out
+}
+
+@inline priv fn put_product(a: [f64], b: [f64], mut to: [f64]) {
+    if a.len() != to.len() || b.len() != to.len() { return }
+    for i in 0..to.len() { to[i] = a[i] * b[i] }
+}
+
+/// What each column adds up to when its numbers are multiplied by `v`.
+priv fn against(x: Columns, v: [f64]) -> Vec<f64> { [sum_of_products(x.column(c), v) for c in 0..x.cols] }
+
+/// The answer of a line for every row.
+priv fn times(x: Columns, w: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(x.rows, 0.0)
+    for c in 0..x.cols { if w[c] != 0.0 { add_times(w[c], x.column(c), mut out) } }
+    out
+}
+
+/// Takes the mean out of every column and gives the means.
+priv fn centre(mut x: Columns) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for c in 0..x.cols {
+        let m = mean(x.column(c))
+        for r in c * x.rows..(c + 1) * x.rows { x.data[r] -= m }
+        out.push(m)
+    }
+    out
+}
+
+/// A line from weights for centred columns, or the error if they are of no use.
+priv fn line_from(move w: Vec<f64>, means: [f64], middle: f64) -> Lines fails { Error } {
+    let shift = middle
+    for i in 0..w.len() { shift -= w[i] * means[i] }
+    if !std.f64.is_finite(shift) || !are_finite(w) { fail .Singular }
+    Lines { weights: Matrix { rows: 1, cols: w.len(), data: move w }, shifts: [shift] }
+}
+
+/// Half the mean squared error plus `alpha` times the weights: `mix` of it on their sizes, which makes useless ones
+/// exactly 0, and the rest on half their squares.
+priv fn fit_lasso(x: Matrix, y: [f64], alpha: f64, mix: f64) -> Lines fails { Error } {
+    if !(alpha >= 0.0 && std.f64.is_finite(alpha)) { fail .BadOption { name: "alpha" } }
+    if !(mix >= 0.0 && mix <= 1.0) { fail .BadOption { name: "mix" } }
+    let p = x.cols
+    if p > MOST_WEIGHTS { fail .TooWide { weights: p } }
+    let own = columns_of(x)
+    let means = centre(mut own)
+    let middle = mean(y)
+    let n = x.rows.to_f64()
+    let off = [v - middle for v in y]
+    let pull = [v / n for v in against(own, off)]
+    let table = products_of(own, [])
+    for i in 0..p { for j in 0..i + 1 {
+        table[i * p + j] /= n
+        table[j * p + i] = table[i * p + j]
+    } }
+    let w: Vec<f64> = Vec.filled(p, 0.0)
+    // What the weights so far explain of each column's pull.
+    let said: Vec<f64> = Vec.filled(p, 0.0)
+    let goal = 1e-10 * spread(y)
+    for _ in 0..20000u64 {
+        let farthest: f64 = 0.0
+        for j in 0..p {
+            let own_size = table[j * p + j]
+            if own_size <= 0.0 { continue }
+            let rest = pull[j] - said[j] + own_size * w[j]
+            let next_w = shrunk(rest, alpha * mix) / (own_size + alpha * (1.0 - mix))
+            let step = next_w - w[j]
+            if step == 0.0 { continue }
+            w[j] = next_w
+            add_times(step, table[j * p..(j + 1) * p], mut said)
+            farthest = std.f64.max(farthest, std.f64.abs(step) * std.f64.sqrt(own_size))
+        }
+        if farthest <= goal { break }
+    }
+    line_from(move w, means, middle)?
+}
+
+/// A line that far outliers pull no harder than those `reach` typical misses away. How large a typical miss is
+/// gets worked out with it (Huber's method, as in `HuberRegressor`).
+priv fn fit_huber(x: Matrix, y: [f64], alpha: f64, reach: f64) -> Lines fails { Error } {
+    if !(alpha >= 0.0 && std.f64.is_finite(alpha)) { fail .BadOption { name: "alpha" } }
+    if !(reach > 1.0 && std.f64.is_finite(reach)) { fail .BadOption { name: "reach" } }
+    let (n, wide) = (x.rows, x.cols + 1)
+    if wide > MOST_WEIGHTS { fail .TooWide { weights: wide } }
+    let own = with_shift(columns_of(x))
+    let w: Vec<f64> = Vec.filled(wide, 0.0)
+    w[wide - 1] = median(y)
+    let miss = [v - w[wide - 1] for v in y]
+    let unit = std.f64.max(spread(y), 1e-300)
+    let size = std.f64.max(median([std.f64.abs(m) for m in miss]) * 1.4826, 1e-6 * unit)
+    let weights: Vec<f64> = Vec.filled(n, 1.0)
+    for _ in 0..500u64 {
+        for r in 0..n {
+            let far = std.f64.abs(miss[r])
+            weights[r] = if far <= reach * size { 1.0 } else { reach * size / far }
+        }
+        let table = products_of(own, weights)
+        let next_w = against(own, [weights[r] * y[r] for r in 0..n])
+        for i in 0..x.cols { table[i * wide + i] += alpha * size }
+        table[wide * wide - 1] += 1e-12 * n.to_f64()
+        solve(mut table, mut next_w)?
+        let said = times(own, next_w)
+        let moved_by: f64 = 0.0
+        for r in 0..n {
+            let m = y[r] - said[r]
+            moved_by = std.f64.max(moved_by, std.f64.abs(m - miss[r]))
+            miss[r] = m
+        }
+        w = move next_w
+        // The typical miss that suits these misses: found from itself, a few steps at a time.
+        let before = size
+        for _ in 0..50u64 {
+            let (near, far): (f64, f64) = (0.0, 0.0)
+            for m in miss { if std.f64.abs(m) <= reach * size { near += (m / unit) * (m / unit) } else { far += 1.0 } }
+            let room = n.to_f64() - reach * reach * far
+            let next_size = if room > 0.0 { std.f64.sqrt(near / room) * unit } else { size * 2.0 }
+            let is_done = std.f64.abs(next_size - size) <= 1e-13 * size
+            size = std.f64.max(next_size, 1e-12 * unit)
+            if is_done { break }
+        }
+        if moved_by <= 1e-10 * unit && std.f64.abs(size - before) <= 1e-10 * unit { break }
+    }
+    if !are_finite(w) { fail .Singular }
+    let shift = w[x.cols]
+    w.truncate(x.cols)
+    Lines { weights: Matrix { rows: 1, cols: x.cols, data: move w }, shifts: [shift] }
+}
+
+/// How far to go along `step` before a number of `v` would fall to 0.
+priv fn reach_of(v: [f64], step: [f64]) -> f64 {
+    let out: f64 = 1e20
+    for i in 0..v.len() { if step[i] < 0.0 { out = std.f64.min(out, -v[i] / step[i]) } }
+    out
+}
+
+/// A line that `share` of the rows lie below. It makes the sum of the misses smallest, each times `share` above the
+/// line and `1 - share` below it, by the interior method of Frisch and Newton as Portnoy and Koenker describe it.
+priv fn fit_quantile(x: Matrix, y: [f64], share: f64, alpha: f64) -> Lines fails { Error } {
+    if !(share > 0.0 && share < 1.0) { fail .BadOption { name: "share" } }
+    if !(alpha >= 0.0 && std.f64.is_finite(alpha)) { fail .BadOption { name: "alpha" } }
+    let wide = x.cols + 1
+    if wide > MOST_WEIGHTS { fail .TooWide { weights: wide } }
+    // Amounts are measured from their middle in units of their spread, so that the same limits suit all.
+    let middle = quantile(y, share)
+    let unit = spread(y)
+    if unit == 0.0 { return Lines { weights: Matrix { rows: 1, cols: x.cols, data: Vec.filled(x.cols, 0.0) }, shifts: [middle] } }
+    let goal = [(v - middle) / unit for v in y]
+    let own = with_shift(columns_of(x))
+    if alpha > 0.0 {
+        // A weight costs `alpha` per row and unit. That is what two more rows cost, one for each side.
+        let more = Columns { rows: own.rows + 2 * x.cols, cols: wide, data: Vec.with_capacity<f64>((own.rows + 2 * x.cols) * wide) }
+        for c in 0..wide {
+            for v in own.column(c) { more.data.push(v) }
+            for k in 0..2 * x.cols { more.data.push(if k / 2 != c { 0.0 } else if k % 2 == 0 { alpha * x.rows.to_f64() } else { -alpha * x.rows.to_f64() }) }
+        }
+        for _ in 0..2 * x.cols { goal.push(0.0) }
+        own = move more
+    }
+    let n = own.rows
+    // `a` lies between 0 and 1 for each row: at the ends if the row is above or below the line, between if it is on it.
+    let a: Vec<f64> = Vec.filled(n, 1.0 - share)
+    let b: Vec<f64> = Vec.filled(n, share)
+    let start = products_of(own, [])
+    let w = against(own, goal)
+    for i in 0..wide { start[i * wide + i] += 1e-10 * start[i * wide + i] + 1e-300 }
+    solve(mut start, mut w)?
+    // Both hold how far a row is from the line, `up` above it and `down` below it.
+    let (up, down): (Vec<f64>, Vec<f64>) = ([], [])
+    let said = times(own, w)
+    for r in 0..n {
+        let m = said[r] - goal[r]
+        down.push(std.f64.max(m, 0.0) + 1e-3)
+        up.push(std.f64.max(-m, 0.0) + 1e-3)
+    }
+    let weights: Vec<f64> = Vec.filled(n, 0.0)
+    for _ in 0..100u64 {
+        let gap: f64 = 0.0
+        for r in 0..n { gap += down[r] * a[r] + up[r] * b[r] }
+        if gap <= 1e-11 * n.to_f64() { break }
+        for r in 0..n { weights[r] = 1.0 / (down[r] / a[r] + up[r] / b[r]) }
+        let miss = [down[r] - up[r] for r in 0..n]
+        let table = products_of(own, weights)
+        for i in 0..wide { table[i * wide + i] += 1e-12 * table[i * wide + i] + 1e-300 }
+        let pull = [weights[r] * miss[r] for r in 0..n]
+        let step = against(own, pull)
+        let saved = table.clone()
+        solve(mut table, mut step)?
+        let along = times(own, step)
+        let da = [weights[r] * (along[r] - miss[r]) for r in 0..n]
+        let db = [-v for v in da]
+        let ddown = [-down[r] * (1.0 + da[r] / a[r]) for r in 0..n]
+        let dup = [-up[r] * (1.0 + db[r] / b[r]) for r in 0..n]
+        let far = std.f64.min(0.9995 * std.f64.min(reach_of(a, da), reach_of(b, db)), 1.0)
+        let deep = std.f64.min(0.9995 * std.f64.min(reach_of(down, ddown), reach_of(up, dup)), 1.0)
+        if std.f64.min(far, deep) < 1.0 {
+            // The first step shows how much can be gained, the second one goes there and stays clear of the walls.
+            let left: f64 = 0.0
+            for r in 0..n { left += (down[r] + deep * ddown[r]) * (a[r] + far * da[r]) + (up[r] + deep * dup[r]) * (b[r] + far * db[r]) }
+            let mu = gap * (left / gap) * (left / gap) * (left / gap) / (2.0 * n.to_f64())
+            let more = [mu * (1.0 / a[r] - 1.0 / b[r]) - da[r] * ddown[r] / a[r] + db[r] * dup[r] / b[r] for r in 0..n]
+            for r in 0..n { pull[r] = weights[r] * (miss[r] - more[r]) }
+            step = against(own, pull)
+            solve(mut saved, mut step)?
+            along = times(own, step)
+            for r in 0..n {
+                let (oa, ob, od, ou) = (da[r], db[r], ddown[r], dup[r])
+                da[r] = weights[r] * (along[r] - miss[r] + more[r])
+                db[r] = -da[r]
+                ddown[r] = (mu - down[r] * da[r] - oa * od) / a[r] - down[r]
+                dup[r] = (mu - up[r] * db[r] - ob * ou) / b[r] - up[r]
+            }
+            far = std.f64.min(0.9995 * std.f64.min(reach_of(a, da), reach_of(b, db)), 1.0)
+            deep = std.f64.min(0.9995 * std.f64.min(reach_of(down, ddown), reach_of(up, dup)), 1.0)
+        }
+        add_times(far, da, mut a)
+        add_times(far, db, mut b)
+        add_times(deep, ddown, mut down)
+        add_times(deep, dup, mut up)
+        add_times(-deep, step, mut w)
+    }
+    if !are_finite(w) { fail .Singular }
+    let shift = middle + unit * w[x.cols]
+    w.truncate(x.cols)
+    Lines { weights: Matrix { rows: 1, cols: x.cols, data: [unit * v for v in w] }, shifts: [shift] }
+}

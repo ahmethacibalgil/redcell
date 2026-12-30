@@ -1,0 +1,239 @@
+/// How far a model can be trusted: chances that come true as often as they say, and ranges instead of single amounts.
+namespace redcell
+
+@derive(Copy) pub enum Calibration {
+    /// An S-curve over the log-odds (Platt's method). Good with few rows.
+    Smooth
+    /// Any curve that never falls (isotonic regression). Needs a thousand rows or more.
+    Stairs
+}
+
+/// Turns the chance that a model gives into one that comes true as often.
+@derive(std.Json) priv enum Curve {
+    Smooth { slope: f64, shift: f64 }
+    /// The chance at each of these places, with straight lines between them.
+    Stairs { from: Vec<f64>, to: Vec<f64> }
+}
+
+priv fn log_odds(p: f64) -> f64 {
+    let q = std.f64.clamp(p, 1e-12, 1.0 - 1e-12)
+    std.f64.ln(q / (1.0 - q))
+}
+
+priv fn on_curve(c: Curve, p: f64) -> f64 {
+    match c {
+        .Smooth { slope, shift } => sigmoid(slope * log_odds(p) + shift)
+        .Stairs { from, to } => {
+            let k = std.slice.partition_point(from, |x: f64| -> bool { x < p })
+            if k == 0 { to[0] } else if k == from.len() { to[k - 1] } else {
+                let part = (p - from[k - 1]) / (from[k] - from[k - 1])
+                to[k - 1] * (1.0 - part) + to[k] * part
+            }
+        }
+    }
+}
+
+priv fn learn_curve(chances: [f64], truth: [bool], how: Calibration) -> Curve fails { Error } {
+    let positives: f64 = 0.0
+    for y in truth { if y { positives += 1.0 } }
+    let n = truth.len().to_f64()
+    if positives == 0.0 || positives == n { fail .OneClass }
+    if how is .Smooth {
+        // Platt's targets stay clear of 0 and 1, so a few lucky rows do not make the curve too sure.
+        let (high, low) = ((positives + 1.0) / (positives + 2.0), 1.0 / (n - positives + 2.0))
+        let (slope, shift): (f64, f64) = (1.0, 0.0)
+        for _ in 0..100u64 {
+            let (ga, gb, haa, hab, hbb): (f64, f64, f64, f64, f64) = (0.0, 0.0, 1e-9, 0.0, 1e-9)
+            for r in 0..truth.len() {
+                let z = log_odds(chances[r])
+                let p = sigmoid(slope * z + shift)
+                let miss = p - (if truth[r] { high } else { low })
+                let bend = p * (1.0 - p)
+                ga += miss * z
+                gb += miss
+                haa += bend * z * z
+                hab += bend * z
+                hbb += bend
+            }
+            let whole = haa * hbb - hab * hab
+            if !(whole > 0.0) { break }
+            let (da, db) = ((hbb * ga - hab * gb) / whole, (haa * gb - hab * ga) / whole)
+            // No step may leave the part of the curve where Newton's method can be relied on.
+            let size = std.f64.max(1.0, std.f64.max(std.f64.abs(da), std.f64.abs(db)))
+            slope -= da / size
+            shift -= db / size
+            if std.f64.abs(da) + std.f64.abs(db) < 1e-12 { break }
+        }
+        return .Smooth { slope, shift }
+    }
+    let order = [r for r in 0..truth.len()]
+    order.sort_by { a, b => if chances[a] < chances[b] { .Less } else if chances[a] > chances[b] { .Greater } else { a.cmp(b) } }
+    // Equal chances share a step. A step that lies below the one before it is joined with it.
+    let steps: Vec<(f64, f64, f64, f64)> = []
+    let i: u64 = 0
+    while i < order.len() {
+        let j = i
+        let sum: f64 = 0.0
+        while j < order.len() && chances[order[j]] == chances[order[i]] {
+            if truth[order[j]] { sum += 1.0 }
+            j += 1
+        }
+        let step = (chances[order[i]], chances[order[i]], sum, (j - i).to_f64())
+        while !steps.is_empty() {
+            let before = steps[steps.len() - 1]
+            if before.2 * step.3 < step.2 * before.3 { break }
+            step = (before.0, step.1, before.2 + step.2, before.3 + step.3)
+            let _ = steps.try_pop()
+        }
+        steps.push(step)
+        i = j
+    }
+    let (from, to): (Vec<f64>, Vec<f64>) = ([], [])
+    for s in steps {
+        from.push(s.0)
+        to.push(s.2 / s.3)
+        if s.1 > s.0 {
+            from.push(s.1)
+            to.push(s.2 / s.3)
+        }
+    }
+    .Stairs { from, to }
+}
+
+/// The same model with chances that come true as often as they say. `t` must hold rows that it was not trained on:
+/// on its own rows every model looks too sure. `effects` still tell about the answer before this.
+pub fn Model.calibrate(m: Model, t: Table, how: Calibration) -> Model fails { Error } {
+    if m.classes.is_empty() { fail .WrongTask }
+    let known = t.drop_missing([m.target.clone()])?
+    let out = m.clone()
+    out.curves = []
+    let said = out.raw(known)?
+    let truth = class_numbers(known, m.target, m.classes)?
+    // Two classes need one curve, as the other chance is the rest.
+    for k in 0..(if m.classes.len() == 2 { 1u64 } else { m.classes.len() }) {
+        let class = if m.classes.len() == 2 { 1u64 } else { k }
+        out.curves.push(learn_curve([said.at(r, class) for r in 0..said.rows], [y == class for y in truth], how)?)
+    }
+    // How far it misses was measured on other chances.
+    out.misses = []
+    out
+}
+
+/// Puts the chances of one row on the curves, so that they still add up to 1.
+priv fn bend_chances(curves: [Curve], mut row: [f64]) {
+    if curves.len() == 1 && row.len() == 2 {
+        row[1] = on_curve(curves[0], row[1])
+        row[0] = 1.0 - row[1]
+        return
+    }
+    let total: f64 = 0.0
+    for k in 0..row.len() {
+        row[k] = on_curve(curves[k], row[k])
+        total += row[k]
+    }
+    for k in 0..row.len() { row[k] = if total > 0.0 { row[k] / total } else { 1.0 / row.len().to_f64() } }
+}
+
+/// How far the model is off for each row with an answer: the distance for amounts, and how much the chance of the
+/// true class lacks to 1 for classes.
+priv fn misses_of(m: Model, t: Table) -> Vec<f64> fails { Error } {
+    let known = t.drop_missing([m.target.clone()])?
+    let said = m.raw(known)?
+    if m.classes.is_empty() {
+        let y = known.numbers(m.target)?
+        let out = [std.f64.abs(y[r] - said.data[r]) for r in 0..y.len()]
+        for r in 0..out.len() { if !std.f64.is_finite(out[r]) { fail .NonFinite { row: r } } }
+        return out
+    }
+    let index = Map.new<str, u64>()
+    for k in 0..m.classes.len() { index.insert(m.classes[k].clone(), k) }
+    let d = known.data(m.target)?
+    // A class that the model does not know is missed by as much as can be.
+    [if index.lookup(plain(d.at(r))) is .Some(k) { 1.0 - said.at(r, k) } else { 1.0 } for r in 0..known.rows]
+}
+
+/// More misses than this are kept as so many even steps, always rounded to the careful side.
+const MOST_MISSES: u64 = 10000
+
+priv fn kept_misses(misses: [f64]) -> Vec<f64> {
+    let s = sorted(misses)
+    if s.len() <= MOST_MISSES { return s }
+    [s[(i + 1) * s.len() / MOST_MISSES - 1] for i in 0..MOST_MISSES]
+}
+
+/// The same model, which now knows how far it misses, for `intervals` and `likely`. `t` must hold rows that it was
+/// not trained on.
+pub fn Model.learn_margins(m: Model, t: Table) -> Model fails { Error } {
+    let out = m.clone()
+    out.misses = kept_misses(misses_of(m, t)?)
+    if out.misses.is_empty() { fail .Empty }
+    out
+}
+
+/// Trains on all rows and learns how far such a model misses from `folds` models that did not see the rows they
+/// are tested on. It needs no rows set aside, but takes `folds` times as long again.
+pub fn train_with_margins(t: Table, o: Training, folds: Folds) -> Model fails { Error } {
+    let known = t.drop_missing([o.target.clone()])?
+    let misses: Vec<f64> = []
+    for f in known.folds(folds, stratum(known, o)?)? { for x in misses_of(train(known.take(f.learn)?, o)?, known.take(f.check)?)? { misses.push(x) } }
+    let out = train(known, o)?
+    out.misses = kept_misses(misses)
+    out
+}
+
+/// The miss that at most the share `1 - sure` of new rows go beyond, if they come from where these came from.
+priv fn margin(m: Model, sure: f64) -> Option<f64> fails { Error } {
+    if !(sure > 0.0 && sure < 1.0) { fail .BadOption { name: "sure" } }
+    if m.misses.is_empty() { fail .NoMargins }
+    let n = m.misses.len()
+    // One more than there are, for the new row itself.
+    let k = std.f64.ceil((n + 1).to_f64() * sure - 1e-9).to_u64()
+    if k > n { .None } else { .Some(m.misses[std.num.max(k, 1) - 1]) }
+}
+
+/// Ranges that hold the true amount in the share `sure` of all cases, such as 0.9, as the columns `low`, `amount`
+/// and `high`. That holds for any learner as long as new rows are like those of `learn_margins`; on
+/// average, not for every kind of row. With too few of those rows for so much certainty the ranges have no end.
+pub fn Model.intervals(m: Model, t: Table, sure: f64) -> Table fails { Error } {
+    if !m.classes.is_empty() { fail .WrongTask }
+    let far = margin(m, sure)? ?? std.f64.INFINITY
+    let said = m.raw(t)?.data
+    let out = Table.new()
+    out.put("low", .Numbers([v - far for v in said]))?
+    out.put("amount", .Numbers(said.clone()))?
+    out.put("high", .Numbers([v + far for v in said]))?
+    out
+}
+
+/// The classes that each row may belong to, likeliest first, so that the true one is among them in the share `sure`
+/// of all cases. One class means the model is certain enough, several that it cannot tell, and none
+/// that the row is like nothing it knows.
+pub fn Model.likely(m: Model, t: Table, sure: f64) -> Vec<Vec<str>> fails { Error } {
+    if m.classes.is_empty() { fail .WrongTask }
+    let far = margin(m, sure)? ?? 1.0
+    let said = m.raw(t)?
+    let out: Vec<Vec<str>> = []
+    for r in 0..said.rows {
+        let own = [k for k in 0..said.cols if 1.0 - said.at(r, k) <= far]
+        own.sort_by { a, b => if said.at(r, a) > said.at(r, b) { .Less } else if said.at(r, a) < said.at(r, b) { .Greater } else { a.cmp(b) } }
+        out.push([m.classes[k].clone() for k in own])
+    }
+    out
+}
+
+priv fn are_sound_curves(m: Model) -> bool {
+    if m.curves.is_empty() { return true }
+    if m.curves.len() != (if m.classes.len() == 2 { 1 } else { m.classes.len() }) { return false }
+    for c in m.curves {
+        let is_right = match c {
+            .Smooth { slope, shift } => std.f64.is_finite(slope) && std.f64.is_finite(shift)
+            .Stairs { from, to } => {
+                if from.is_empty() || from.len() != to.len() || !are_finite(from) || !are_finite(to) || !are_rising(to) { return false }
+                for i in 1..from.len() { if from[i] <= from[i - 1] { return false } }
+                to[0] >= 0.0 && to[to.len() - 1] <= 1.0
+            }
+        }
+        if !is_right { return false }
+    }
+    true
+}

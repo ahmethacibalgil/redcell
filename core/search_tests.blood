@@ -1,0 +1,62 @@
+namespace redcell
+
+test "every fold tests other rows and learns from none of them" {
+    let t = many_homes(103, 31)?
+    t.put("who", .Numbers([(i * i % 17).to_f64() for i in 0..103u64]))?
+    t.put("day", .Numbers([(i / 4).to_f64() for i in 0..103u64]))?
+    let odd = ""
+    for f in [Folds { count: 4 }, Folds { count: 4, group: "who" }] {
+        let seen: Vec<u64> = Vec.filled(103, 0)
+        for part in t.folds(f, "")? {
+            if part.learn.len() + part.check.len() != 103 { odd.push("size ") }
+            for r in part.check {
+                seen[r] += 1
+                if part.learn.contains(r) { odd.push("both $r ") }
+                if !f.group.is_empty() { for q in part.learn { if t.numbers("who")?[q] == t.numbers("who")?[r] { odd.push("group ") } } }
+            }
+        }
+        for n in seen { if n != 1 { odd.push("seen $n ") } }
+    }
+    let day = t.numbers("day")?
+    for part in t.folds(Folds { count: 3, time: "day", gap: 1 }, "")? { for r in part.learn { for q in part.check { if day[r] >= day[q] { odd.push("late ") } } } }
+    assert odd == ""
+    for f in [Folds { count: 1 }, Folds { count: 104 }, Folds { group: "nope" }, Folds { gap: 1 }, Folds { group: "who", time: "day" }, Folds { count: 40, group: "who" }, Folds { time: "day", gap: 90 }] { if (try t.folds(f, "")).is_ok() { odd.push("accepted ") } }
+    assert odd == ""
+}
+
+test "the best way comes first, on one core and on many" {
+    let t = many_homes(1200, 41)?
+    let base = Training { target: "sold", learner: .Binned { rounds: 15 }, features: ["size", "age", "town"] }
+    let ways = vary(base, 7, 1)
+    // One that cannot learn from this table at all.
+    ways.push(Training { learner: .Line {}, ..base.clone() })
+    let odd = ""
+    for s in [Search { folds: Folds { count: 3 }, metric: .Surprise }, Search { folds: Folds { count: 3 }, is_halving: true }] {
+        let b = tune(t, ways, s)?
+        for i in 1..b.trials.len() { if !b.trials[i].scores.is_empty() && b.trials[i].rows == b.trials[i - 1].rows && b.trials[i].score > b.trials[i - 1].score { odd.push("order $i ") } }
+        if b.trials.len() != 8 || !b.trials[7].scores.is_empty() || b.trials[0].rows != 1200 { odd.push("trials ") }
+        if s.is_halving && b.trials[6].rows == 1200 { odd.push("halving ") }
+        let wide = provide { std.tasks.PoolTasks } { tune_wide(t, ways, s)? }
+        if wide.table()?.csv() != b.table()?.csv() { odd.push("wide ") }
+        // The score is that of a plain cross-check.
+        let own = cross_check_by(t, b.trials[0].way, s.folds)?
+        if s.metric == .Usual && own != b.trials[0].scores { odd.push("score ") }
+    }
+    assert odd == ""
+}
+
+test "automl finds a model that does well on unseen rows" {
+    let (t, unseen) = (many_homes(700, 51)?, many_homes(2000, 52)?)
+    let odd = ""
+    for target in ["price", "sold"] {
+        let o = AutoMl { target: target.clone(), budget: 9, folds: Folds { count: 3 }, features: ["size", "age", "town"] }
+        let c = provide { std.tasks.PoolTasks } { automl_wide(t, o)? }
+        let score = c.model.score(unseen)?
+        let plain = train(t, Training { target: target.clone(), learner: if target == "price" { .Line {} } else { .Logistic {} }, features: ["size", "age", "town"] })?.score(unseen)?
+        if c.board.trials.len() != 9 || score < 0.85 || score < plain { odd.push("$target $score $plain ") }
+        if open_model(c.model.save())?.raw(unseen)? != c.model.raw(unseen)? { odd.push("saved ") }
+        if target == "price" && automl(t, o)?.model.save() != c.model.save() { odd.push("one core ") }
+    }
+    assert odd == ""
+    assert (try automl(t, AutoMl { target: "nope" })).is_err() && (try automl(t, AutoMl { target: "price", budget: 0 })).is_err() && (try automl(t, AutoMl { target: "price", metric: .Area })).is_err()
+}

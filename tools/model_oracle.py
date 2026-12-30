@@ -2,10 +2,10 @@
 import math
 import numpy as np, pandas as pd, sklearn
 from sklearn.datasets import load_iris
-from sklearn.linear_model import Ridge, LogisticRegression
+from sklearn.linear_model import ElasticNet, HuberRegressor, Lasso, QuantileRegressor, Ridge, LogisticRegression
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 from sklearn.tree import DecisionTreeRegressor, DecisionTreeClassifier
-from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier, GradientBoostingRegressor
+from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier, GradientBoostingRegressor, HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from sklearn.preprocessing import StandardScaler, OneHotEncoder
 from sklearn.compose import make_column_transformer
 from sklearn.pipeline import make_pipeline
@@ -63,6 +63,27 @@ g2 = GradientBoostingClassifier(n_estimators=20, max_depth=2, min_samples_leaf=5
 test("boosted trees with two classes", ["let (a, b) = halves(IRIS)?", 'let a2 = a.filter { r => r.text("kind")? != "setosa" }?', 'let b2 = b.filter { r => r.text("kind")? != "setosa" }?', 'let m = train(a2, Training { target: "kind", learner: .Boost { rounds: 20, depth: 2, leaf: 5 }, features: ["pl"] })?', f'assert near_to(m.raw(b2)?.data, {arr(g2.predict_proba(b2[["pl"]]))}, 1e-8)'])
 g3 = GradientBoostingClassifier(n_estimators=20, max_depth=2, min_samples_leaf=5, random_state=0).fit(a[["pl"]], a.kind)
 test("boosted trees with three classes", ["let (a, b) = halves(IRIS)?", 'let m = train(a, Training { target: "kind", learner: .Boost { rounds: 20, depth: 2, leaf: 5 }, features: ["pl"] })?', f'assert near_to(m.raw(b)?.data, {arr(g3.predict_proba(b[["pl"]]))}, 1e-8)'])
+# Rounded numbers, so that both put the same rows into the same bins. scikit-learn keeps slopes in 32 bits.
+hg = HistGradientBoostingRegressor(max_iter=40, max_leaf_nodes=6, min_samples_leaf=5, l2_regularization=2.0, early_stopping=False).fit(ha[["area", "age"]], ha.price)
+test("binned trees for amounts, with gaps", ["let (a, b) = halves(HOUSES)?", 'let m = train(a, Training { target: "price", learner: .Binned { rounds: 40, leaves: 6, leaf: 5, l2: 2.0 }, features: ["area", "age"], scale: .Keep })?', f'assert near_to(m.raw(b)?.data, {arr(hg.predict(hb[["area", "age"]]))}, 1e-5)'])
+h2 = HistGradientBoostingClassifier(max_iter=20, max_depth=2, min_samples_leaf=5, early_stopping=False).fit(a2[["pl", "sw"]], a2.kind)
+test("binned trees with two classes", ["let (a, b) = halves(IRIS)?", 'let a2 = a.filter { r => r.text("kind")? != "setosa" }?', 'let b2 = b.filter { r => r.text("kind")? != "setosa" }?', 'let m = train(a2, Training { target: "kind", learner: .Binned { rounds: 20, depth: 2, leaf: 5 }, features: ["pl", "sw"], scale: .Keep })?', f'assert near_to(m.raw(b2)?.data, {arr(h2.predict_proba(b2[["pl", "sw"]]))}, 1e-5)'])
+h3 = HistGradientBoostingClassifier(max_iter=15, max_leaf_nodes=4, min_samples_leaf=5, max_bins=10, early_stopping=False).fit(a[X], a.kind)
+test("binned trees with three classes and few bins", ["let (a, b) = halves(IRIS)?", 'let m = train(a, Training { target: "kind", learner: .Binned { rounds: 15, leaves: 4, leaf: 5, bins: 10 }, scale: .Keep })?', f'assert near_to(m.raw(b)?.data, {arr(h3.predict_proba(b[X]))}, 1e-5)'])
+for name, model, code, slack in [("lasso", Lasso(20.0, tol=1e-12, max_iter=100000), ".Lasso { alpha: 20.0 }", 1e-7), ("elastic net", ElasticNet(5.0, l1_ratio=0.3, tol=1e-12, max_iter=100000), ".Lasso { alpha: 5.0, mix: 0.3 }", 1e-7),
+    ("Huber's line", HuberRegressor(epsilon=1.2, alpha=0.5, tol=1e-9, max_iter=10000), ".Huber { alpha: 0.5, reach: 1.2 }", 1e-4),
+    ("quantile line", QuantileRegressor(quantile=0.37, alpha=0.0, solver="highs"), ".Quantile { share: 0.37 }", 1e-6), ("held back quantile line", QuantileRegressor(quantile=0.83, alpha=5.0, solver="highs"), ".Quantile { share: 0.83, alpha: 5.0 }", 1e-6)]:
+    hz = ha.copy(); hz.iloc[::9, hz.columns.get_loc("price")] *= 3
+    g = make_pipeline(prep(), model).fit(hz[H], hz.price).predict(hb[H])
+    test(name, ["let (a, b) = halves(HOUSES)?", "let y = a.numbers(\"price\")?", "for r in 0..y.len() { if r % 9 == 0 { y[r] *= 3.0 } }", 'a.put("price", .Numbers(y))?', f'let m = train(a, Training {{ target: "price", learner: {code} }})?', f"assert near_to(m.raw(b)?.data, {arr(g)}, {slack})"])
+few = a[(a.kind != "virginica") | (np.arange(len(a)) % 4 == 0)]
+fewer = 'let few = a.take([r for r in 0..a.rows() if a.cell("kind", r)? != .Text("virginica") || r % 4 == 0])?'
+lb = make_pipeline(StandardScaler(), LogisticRegression(C=1.0, tol=1e-12, max_iter=100000, solver="newton-cg", class_weight="balanced"))
+test("balanced logistic regression", ["let (a, b) = halves(IRIS)?", fewer, 'let m = train(few, Training { target: "kind", learner: .Logistic { alpha: 1.0 }, is_balanced: true })?', f"assert near_to(m.raw(b)?.data, {arr(lb.fit(few[X], few.kind).predict_proba(b[X]))}, 1e-6)"])
+two = few[few.kind != "setosa"]
+test("balanced logistic regression with two classes", ["let (a, b) = halves(IRIS)?", fewer, 'let two = few.filter { r => r.text("kind")? != "setosa" }?', 'let m = train(two, Training { target: "kind", learner: .Logistic { alpha: 1.0 }, is_balanced: true })?', f"assert near_to(m.raw(b)?.data, {arr(lb.fit(two[X], two.kind).predict_proba(b[X]))}, 1e-6)"])
+hw = HistGradientBoostingClassifier(max_iter=15, max_leaf_nodes=4, min_samples_leaf=5, early_stopping=False, class_weight="balanced").fit(two[X], two.kind)
+test("balanced binned trees", ["let (a, b) = halves(IRIS)?", fewer, 'let two = few.filter { r => r.text("kind")? != "setosa" }?', 'let m = train(two, Training { target: "kind", learner: .Binned { rounds: 15, leaves: 4, leaf: 5 }, scale: .Keep, is_balanced: true })?', f"assert near_to(m.raw(b)?.data, {arr(hw.predict_proba(b[X]))}, 1e-5)"])
 fs = [RandomForestClassifier(100, random_state=s).fit(a[X], a.kind).score(b[X], b.kind) for s in range(20)]
 out.append(f"/// scikit-learn's forests score from {min(fs)} to {max(fs)} here over 20 seeds.")
 test("a forest scores as well", ["let (a, b) = halves(IRIS)?", 'let m = train(a, Training { target: "kind", learner: .Forest { trees: 100 } })?', f"assert m.score(b)? >= {min(fs) - 0.02:.4f}"])

@@ -1,0 +1,51 @@
+namespace redcell
+
+test "calibrated chances come true as often as they say" {
+    let (t, held, unseen) = (many_homes(1500, 11)?, many_homes(1500, 12)?, many_homes(3000, 13)?)
+    let odd = ""
+    // Trees that learn every row by heart are far too sure.
+    for learner in [Learner.Binned { rounds: 60, rate: 0.6 }, .Tree {}] {
+        let m = train(t, Training { target: "sold", learner, features: ["size", "age", "town"] })?
+        let before = m.measure(unseen, .Surprise)?
+        for how in [Calibration.Smooth, .Stairs] {
+            let c = m.calibrate(held, how)?
+            let after = c.measure(unseen, .Surprise)?
+            if after < before + 0.02 { odd.push("$before $after ") }
+            let said = c.raw(unseen)?
+            for r in 0..said.rows { if std.f64.abs(said.at(r, 0) + said.at(r, 1) + said.at(r, 2) - 1.0) > 1e-9 { odd.push("sum $r ") } }
+            if open_model(c.save())?.raw(unseen)? != said { odd.push("saved ") }
+        }
+    }
+    assert odd == ""
+    assert (try train(t, Training { target: "price", learner: .Line {}, features: ["size"] })?.calibrate(held, .Smooth)).err() is .Some(.WrongTask)
+}
+
+test "ranges hold the truth as often as they promise" {
+    let (t, held, unseen) = (many_homes(1000, 21)?, many_homes(1000, 22)?, many_homes(4000, 23)?)
+    let way = Training { target: "price", learner: .Line {}, features: ["size", "age", "town"] }
+    let class_way = Training { target: "sold", learner: .Logistic {}, features: ["size", "age", "town"] }
+    let odd = ""
+    for m in [train(t, way)?.learn_margins(held)?, train_with_margins(t, way, Folds {})?, open_model(train(t, way)?.learn_margins(held)?.save())?] {
+        for sure in [0.5f64, 0.9, 0.99] {
+            let range = m.intervals(unseen, sure)?
+            let (low, high, y) = (range.numbers("low")?, range.numbers("high")?, unseen.numbers("price")?)
+            let inside: f64 = 0.0
+            for r in 0..y.len() { if y[r] >= low[r] && y[r] <= high[r] { inside += 1.0 } }
+            if std.f64.abs(inside / 4000.0 - sure) > 0.05 { odd.push("$sure ${inside / 4000.0} ") }
+        }
+    }
+    let truth = [unseen.cell("sold", r)?.text() for r in 0..unseen.rows]
+    for m in [train(t, class_way)?.learn_margins(held)?, train_with_margins(t, class_way, Folds { count: 4 })?] {
+        for sure in [0.8f64, 0.95] {
+            let sets = m.likely(unseen, sure)?
+            let inside: f64 = 0.0
+            for r in 0..sets.len() { if sets[r].contains(truth[r]) { inside += 1.0 } }
+            if std.f64.abs(inside / 4000.0 - sure) > 0.05 { odd.push("class $sure ${inside / 4000.0} ") }
+        }
+    }
+    assert odd == ""
+    // Nothing is promised without rows to learn it from, and no end is given if they are too few.
+    let m = train(t, way)?
+    assert (try m.intervals(unseen, 0.9)).err() is .Some(.NoMargins) && (try m.learn_margins(held)?.intervals(unseen, 1.0)).is_err()
+    assert std.f64.is_infinite(m.learn_margins(held.head(5))?.intervals(unseen, 0.9)?.numbers("high")?[0])
+}

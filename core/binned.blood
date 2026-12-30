@@ -1,0 +1,450 @@
+/// Boosted trees that look at 256 bins per feature instead of every number. Much faster than `Boost` on many rows,
+/// and gaps are sent to the side where they fit best.
+namespace redcell
+
+/// How binned trees grow.
+priv struct Plan {
+    rounds: u64
+    rate: f64
+    /// 0 means no limit.
+    depth: u64
+    leaves: u64
+    leaf: u64
+    bins: u64
+    l1: f64
+    l2: f64
+    /// The share of the rows and columns that each tree sees.
+    rows: f64
+    columns: f64
+    patience: u64
+    seed: u64
+}
+
+/// The bin of a gap. The others hold numbers.
+priv const GAP: u64 = 255
+priv const SLOTS: u64 = 256
+/// Beyond this many rows, the edges of the bins come from a sample.
+priv const SAMPLE: u64 = 200000
+/// Less curvature than this says too little about where the best value lies.
+priv const LEAST_BEND: f64 = 0.001
+
+/// A question on bins: `<= bin` goes to the left. Gaps go where `gaps_left` says.
+@derive(Copy) priv struct BinCut { gain: f64, feature: u64, bin: u64, gaps_left: bool, slope: f64, bend: f64, count: u64 }
+
+/// What is known about the rows of a node, per feature and bin: the sums of slope and curvature, and how many rows.
+priv struct Hist { sums: Vec<f64>, counts: Vec<u32> }
+
+priv fn empty_hist(cols: u64) -> Hist { Hist { sums: Vec.filled(cols * SLOTS * 2, 0.0), counts: Vec.filled(cols * SLOTS, 0) } }
+
+/// A part of the training rows with all that is worked out for them, so that every core can take one.
+priv struct Shard {
+    /// The bins of a row lie side by side.
+    bins: Vec<u8>
+    y: Vec<f64>
+    /// How often a row of each class counts.
+    weights: Vec<f64>
+    /// What the trees so far say, per row and output.
+    said: Vec<f64>
+    /// Slope and curvature of the loss, per row, for each output in turn.
+    slopes: Vec<f64>
+    /// The rows, so that those of a node lie side by side, and where they do. Rows that this tree does not see come last.
+    order: Vec<u32>
+    spare: Vec<u32>
+    ranges: Vec<(u64, u64)>
+    hist: Hist
+}
+
+/// What all shards are to do next.
+priv enum Chore {
+    /// Work out the slopes for all outputs.
+    Slopes { classes: u64, outputs: u64 }
+    /// Start a tree for this output. `share` of the rows see it.
+    Begin { output: u64, share: f64, seed: u64 }
+    /// Divide the rows of `node` between two new nodes. Count those of `count`, if that is a node.
+    Divide { node: u64, cut: BinCut, output: u64, count: Option<u64> }
+    /// Add what the tree says to the answers.
+    Finish { output: u64, rate: f64, values: Vec<f64>, asks: Vec<Ask> }
+}
+
+/// A node as the rows left out of its tree see it. A leaf has `left` 0.
+@derive(Copy) priv struct Ask { feature: u64, bin: u64, gaps_left: bool, left: u64 }
+
+/// Where the bins of a feature end. A number lies in the first bin whose edge is not below it.
+priv fn edges_for(v: [f64], bins: u64, seed: u64) -> Vec<f64> {
+    let known: Vec<f64> = []
+    if v.len() > SAMPLE {
+        // One row out of each of so many equal parts.
+        let state = seed
+        for i in 0..SAMPLE {
+            let (from, to) = (i * v.len() / SAMPLE, (i + 1) * v.len() / SAMPLE)
+            let x = v[from + below(mut state, to - from)]
+            if x == x { known.push(x) }
+        }
+    } else { for x in v { if x == x { known.push(x) } } }
+    if known.is_empty() { return [] }
+    let s = sorted(known)
+    let own: Vec<f64> = [s[0]]
+    for x in s { if x != own[own.len() - 1] { own.push(x) } }
+    let out: Vec<f64> = []
+    if own.len() <= bins {
+        for i in 1..own.len() {
+            let cut = own[i - 1] / 2.0 + own[i] / 2.0
+            // Rounding must not move the upper value to the lower side.
+            out.push(if cut >= own[i] { own[i - 1] } else { cut })
+        }
+        return out
+    }
+    let all = edges_of(s, bins + 1)
+    for i in 1..bins { if out.is_empty() || all[i] != out[out.len() - 1] { out.push(all[i]) } }
+    out
+}
+
+@overflow(wrap) @inline priv fn bin_of(edges: [f64], x: f64) -> u64 {
+    if x != x { return GAP }
+    let (from, n) = (0u64, edges.len())
+    // Halves the range without a jump that could be guessed wrong.
+    while n > 1 {
+        let half = n / 2
+        from += if edges[from + half - 1] < x { half } else { 0 }
+        n -= half
+    }
+    from + (if n == 1 && edges[from] < x { 1 } else { 0 })
+}
+
+/// Counts the rows `at` into `h`.
+@overflow(wrap) priv fn Shard.count(s: Shard, at: [u32], slopes: [f64], is_even: bool, mut h: Hist) {
+    if at.is_empty() { return }
+    let cols = s.bins.len() / s.y.len()
+    let bins: [u8] = s.bins
+    let sums = h.sums.slice_mut(0, h.sums.len())
+    let counts = h.counts.slice_mut(0, h.counts.len())
+    for i in 0..at.len() {
+        let r = at[i].to_u64()
+        let step = std.simd.f64x2.load_slice(slopes, r * 2)
+        let row = bins[r * cols..r * cols + cols]
+        for f in 0..row.len() {
+            let k = f * SLOTS + row[f].to_u64()
+            std.simd.f64x2.store_slice(std.simd.f64x2.load_slice(sums, k * 2) + step, mut sums, k * 2)
+            // With a curvature of 1 everywhere its sum is the count.
+            if !is_even { counts[k] += 1 }
+        }
+    }
+}
+
+priv fn Shard.slopes_of(s: Shard, output: u64) -> [f64] { s.slopes[output * s.y.len() * 2..(output + 1) * s.y.len() * 2] }
+
+@overflow(wrap) priv fn do_chore(mut s: Shard, c: Chore, is_even: bool) {
+    let n = s.y.len()
+    match c {
+        .Slopes { classes, outputs } => {
+            if classes == 0 { for r in 0..n { s.slopes[r * 2] = s.said[r] - s.y[r] } }
+            else if outputs == 1 {
+                for r in 0..n {
+                    let p = sigmoid(s.said[r])
+                    let weight = s.weights[s.y[r].to_u64()]
+                    s.slopes[r * 2] = weight * (p - s.y[r])
+                    s.slopes[r * 2 + 1] = weight * p * (1.0 - p)
+                }
+            } else {
+                for r in 0..n {
+                    let weight = s.weights[s.y[r].to_u64()]
+                    let top = -std.f64.INFINITY
+                    for o in 0..outputs { top = std.f64.max(top, s.said[r * outputs + o]) }
+                    let total: f64 = 0.0
+                    for o in 0..outputs {
+                        let e = std.f64.exp(s.said[r * outputs + o] - top)
+                        s.slopes[(o * n + r) * 2] = e
+                        total += e
+                    }
+                    for o in 0..outputs {
+                        let p = s.slopes[(o * n + r) * 2] / total
+                        s.slopes[(o * n + r) * 2] = weight * (p - (if s.y[r].to_u64() == o { 1.0 } else { 0.0 }))
+                        s.slopes[(o * n + r) * 2 + 1] = weight * p * (1.0 - p)
+                    }
+                }
+            }
+        }
+        .Begin { output, share, seed } => {
+            let state = seed
+            let (seen, last) = (0u64, n)
+            for r in 0..n {
+                if share < 1.0 && next(mut state).to_f64() / 18446744073709551616.0 >= share {
+                    last -= 1
+                    s.order[last] = r.to_u32()
+                } else {
+                    s.order[seen] = r.to_u32()
+                    seen += 1
+                }
+            }
+            s.ranges.clear()
+            s.ranges.push((0, seen))
+            s.fill_hist(0, output, is_even)
+        }
+        .Divide { node, cut, output, count } => {
+            let (from, to) = s.ranges[node]
+            let cols = s.bins.len() / n
+            let middle = from
+            {
+                let bins: [u8] = s.bins
+                let order = s.order.slice_mut(from, to)
+                let spare = s.spare.slice_mut(0, to - from)
+                let (a, b) = (0u64, 0u64)
+                for i in 0..order.len() {
+                    let r = order[i]
+                    let k = bins[r.to_u64() * cols + cut.feature].to_u64()
+                    let is_left = if k == GAP { cut.gaps_left } else { k <= cut.bin }
+                    // Both places are written and one is kept, which spares a jump that could be guessed wrong.
+                    order[a] = r
+                    spare[b] = r
+                    let one: u64 = if is_left { 1 } else { 0 }
+                    a += one
+                    b += 1 - one
+                }
+                for i in 0..b { order[a + i] = spare[i] }
+                middle += a
+            }
+            // Nodes are numbered as they come, two at a time.
+            s.ranges.push((from, middle))
+            s.ranges.push((middle, to))
+            if count is .Some(k) { s.fill_hist(k, output, is_even) }
+        }
+        .Finish { output, rate, values, asks } => {
+            let outputs = s.said.len() / n
+            for k in 0..asks.len() {
+                if asks[k].left != 0 { continue }
+                let (from, to) = s.ranges[k]
+                let step = rate * values[k]
+                for i in from..to { s.said[s.order[i].to_u64() * outputs + output] += step }
+            }
+            let cols = s.bins.len() / n
+            for i in s.ranges[0].1..n {
+                let r = s.order[i].to_u64()
+                let at: u64 = 0
+                while asks[at].left != 0 {
+                    let k = s.bins[r * cols + asks[at].feature].to_u64()
+                    at = asks[at].left + (if (if k == GAP { asks[at].gaps_left } else { k <= asks[at].bin }) { 0 } else { 1 })
+                }
+                s.said[r * outputs + output] += rate * values[at]
+            }
+        }
+    }
+}
+
+/// Counts the rows of `node` into the shard's own table.
+priv fn Shard.fill_hist(mut s: Shard, node: u64, output: u64, is_even: bool) {
+    let h = std.mem.replace(mut s.hist, Hist { sums: [], counts: [] })
+    for v in mut h.sums { v = 0.0 }
+    for v in mut h.counts { v = 0 }
+    s.count(s.order[s.ranges[node].0..s.ranges[node].1], s.slopes_of(output), is_even, mut h)
+    s.hist = move h
+}
+
+/// How good it is to give these rows one value of their own.
+@inline priv fn worth(slope: f64, bend: f64, p: Plan) -> f64 {
+    let s = shrunk(slope, p.l1)
+    s * s / (bend + p.l2 + 1e-15)
+}
+
+@inline priv fn shrunk(slope: f64, l1: f64) -> f64 { if slope > l1 { slope - l1 } else if slope < -l1 { slope + l1 } else { 0.0 } }
+
+priv fn best_value(slope: f64, bend: f64, p: Plan) -> f64 { -shrunk(slope, p.l1) / (bend + p.l2 + 1e-15) }
+
+/// A node that may still be split.
+priv struct Sprout { node: u64, depth: u64, slope: f64, bend: f64, count: u64, hist: Hist, best: Option<BinCut> }
+
+@overflow(wrap) @inline priv fn count_in(h: Hist, k: u64, is_even: bool) -> u64 { if is_even { h.sums[k * 2 + 1].to_u64() } else { h.counts[k].to_u64() } }
+
+/// The question that tells most about these rows.
+@overflow(wrap) priv fn Sprout.seek(mut s: Sprout, features: [u64], edges: [Vec<f64>], p: Plan, is_even: bool) {
+    let whole = worth(s.slope, s.bend, p)
+    let best: Option<BinCut> = .None
+    let top: f64 = 0.0
+    for f in features {
+        let last = edges[f].len()
+        let gap = f * SLOTS + GAP
+        let gaps = count_in(s.hist, gap, is_even)
+        // First all gaps go to the right, then, if there are any, to the left.
+        for way in 0..(if gaps > 0 { 2u64 } else { 1u64 }) {
+            let (slope, bend, count): (f64, f64, u64) = if way == 0 { (0.0, 0.0, 0) } else { (s.hist.sums[gap * 2], s.hist.sums[gap * 2 + 1], gaps) }
+            // Splitting after the last bin sets the gaps apart.
+            for b in 0..last + (if way == 0 && gaps > 0 { 1 } else { 0 }) {
+                let k = f * SLOTS + b
+                slope += s.hist.sums[k * 2]
+                bend += s.hist.sums[k * 2 + 1]
+                count += count_in(s.hist, k, is_even)
+                if count < p.leaf || bend < LEAST_BEND { continue }
+                if s.count - count < p.leaf || s.bend - bend < LEAST_BEND { break }
+                let gain = worth(slope, bend, p) + worth(s.slope - slope, s.bend - bend, p) - whole
+                if gain > top {
+                    top = gain
+                    best = .Some(BinCut { gain, feature: f, bin: b, gaps_left: way == 1, slope, bend, count })
+                }
+            }
+        }
+    }
+    s.best = best
+}
+
+/// Trees on `x`, whose gaps are NaN. `each` lets every shard do a chore, on one core or on many: the shards do not
+/// depend on each other and there are as many on every machine, so the answer is always the same.
+priv fn fit_binned(x: Matrix, goal: Goal, held: Option<(Matrix, Vec<f64>)>, p: Plan, each: (mut [Shard], Chore) -> ()) -> Boosted {
+    let outputs: u64 = if goal.classes <= 2 { 1 } else { goal.classes }
+    let base: Vec<f64> = []
+    if goal.classes == 0 { base.push(mean(goal.y)) }
+    else {
+        let shares = node_value(goal, [i for i in 0..x.rows])
+        // Every class that is there has the same share of balanced rows.
+        for k in 0..shares.len() { shares[k] *= goal.weights[k] }
+        if outputs == 1 { base.push(std.f64.ln(shares[1] / shares[0])) }
+        // A class that only the held rows have starts very low.
+        else { for s in shares { base.push(std.f64.ln(std.f64.max(s, 1e-9))) } }
+    }
+    let is_even = goal.classes == 0
+    let edges = [edges_for([x.at(r, f) for r in 0..x.rows], p.bins, p.seed) for f in 0..x.cols]
+    let parts = std.num.clamp(x.rows / 8192, 1, 32)
+    let shards: Vec<Shard> = []
+    for i in 0..parts {
+        let (from, to) = (i * x.rows / parts, (i + 1) * x.rows / parts)
+        let n = to - from
+        let bins = Vec.with_capacity<u8>(n * x.cols)
+        for r in from..to { for f in 0..x.cols { bins.push(bin_of(edges[f], x.at(r, f)).to_u8()) } }
+        let said: Vec<f64> = []
+        for _ in 0..n { for v in base { said.push(v) } }
+        shards.push(Shard { bins, y: goal.y[from..to].to_vec(), weights: goal.weights.clone(), said, slopes: Vec.filled(n * outputs * 2, 1.0), order: Vec.filled(n, 0), spare: Vec.filled(n, 0), ranges: [], hist: empty_hist(x.cols) })
+    }
+    let state = p.seed
+    let trees: Vec<Tree> = []
+    let hold_said: Vec<f64> = []
+    let (best_loss, best_rounds): (f64, u64) = (std.f64.INFINITY, 0)
+    if held is .Some(h) {
+        for _ in 0..h.0.rows { for v in base { hold_said.push(v) } }
+        best_loss = loss_of(hold_said, h.1, goal.classes)
+    }
+    for round in 0..p.rounds {
+        each(mut shards, .Slopes { classes: goal.classes, outputs })
+        for output in 0..outputs {
+            let features = [f for f in 0..x.cols]
+            if p.columns < 1.0 {
+                features = shuffled(x.cols, next(mut state))
+                features.truncate(std.num.max(std.f64.round(p.columns * x.cols.to_f64()).to_u64(), 1))
+                features.sort_unstable()
+            }
+            trees.push(grow_binned(mut shards, output, features, edges, p, is_even, next(mut state), each))
+        }
+        if held is .Some(h) {
+            walk(trees[round * outputs..], h.0, p.rate, outputs, mut hold_said)
+            let loss = loss_of(hold_said, h.1, goal.classes)
+            if loss < best_loss - 1e-7 {
+                best_loss = loss
+                best_rounds = round + 1
+            } else if round + 1 >= best_rounds + p.patience { break }
+        }
+    }
+    if held.is_some() { trees.truncate(best_rounds * outputs) }
+    Boosted { base, rate: p.rate, trees }
+}
+
+/// How far the answers are from the truth: the mean squared miss, or the mean surprise at the true class.
+priv fn loss_of(said: [f64], y: [f64], classes: u64) -> f64 {
+    let outputs = said.len() / y.len()
+    let total: f64 = 0.0
+    for r in 0..y.len() {
+        if classes == 0 { total += (said[r] - y[r]) * (said[r] - y[r]) }
+        else { total -= std.f64.ln(std.f64.max(chances_of(said[r * outputs..(r + 1) * outputs])[y[r].to_u64()], 1e-300)) }
+    }
+    total / y.len().to_f64()
+}
+
+/// Adds up what the shards counted.
+@overflow(wrap) priv fn gathered(shards: [Shard], cols: u64) -> Hist {
+    let out = empty_hist(cols)
+    for s in shards {
+        let (from, counts): ([f64], [u32]) = (s.hist.sums, s.hist.counts)
+        add_times(1.0, from, mut out.sums)
+        for k in 0..counts.len() { out.counts[k] += counts[k] }
+    }
+    out
+}
+
+priv fn grow_binned(mut shards: Vec<Shard>, output: u64, features: [u64], edges: [Vec<f64>], p: Plan, is_even: bool, seed: u64, each: (mut [Shard], Chore) -> ()) -> Tree {
+    let cols = edges.len()
+    let state = seed
+    each(mut shards, .Begin { output, share: p.rows, seed: next(mut state) })
+    let root = Sprout { node: 0, depth: 0, slope: 0.0, bend: 0.0, count: 0, hist: gathered(shards, cols), best: .None }
+    // Every row lies in one bin of the first feature.
+    for b in 0..SLOTS {
+        root.slope += root.hist.sums[b * 2]
+        root.bend += root.hist.sums[b * 2 + 1]
+        root.count += count_in(root.hist, b, is_even)
+    }
+    let nodes: Vec<Node> = [leaf([best_value(root.slope, root.bend, p)])]
+    let asks: Vec<Ask> = [Ask { feature: 0, bin: 0, gaps_left: false, left: 0 }]
+    if p.leaves > 1 && root.count >= 2 * p.leaf { root.seek(features, edges, p, is_even) }
+    let open: Vec<Sprout> = [move root]
+    let leaves: u64 = 1
+    while leaves < p.leaves {
+        // The node whose question tells most comes first.
+        let pick: Option<u64> = .None
+        let top: f64 = 0.0
+        for i in 0..open.len() { if open[i].best is .Some(c) { if c.gain > top {
+            top = c.gain
+            pick = .Some(i)
+        } } }
+        let .Some(at) = pick else { break }
+        let .Ok(s) = try open.swap_remove(at) else { break }
+        let .Some(cut) = s.best else { break }
+        let left = nodes.len()
+        let edge = edges[cut.feature]
+        nodes[s.node].feature = cut.feature
+        nodes[s.node].cut = if cut.bin < edge.len() { edge[cut.bin] } else { std.f64.MAX }
+        nodes[s.node].left = left
+        nodes[s.node].right = left + 1
+        if cut.gaps_left { nodes[s.node].gaps_left = .Some(true) }
+        asks[s.node] = Ask { feature: cut.feature, bin: cut.bin, gaps_left: cut.gaps_left, left }
+        leaves += 1
+        let low = Sprout { node: left, depth: s.depth + 1, slope: cut.slope, bend: cut.bend, count: cut.count, hist: Hist { sums: [], counts: [] }, best: .None }
+        let high = Sprout { node: left + 1, depth: s.depth + 1, slope: s.slope - cut.slope, bend: s.bend - cut.bend, count: s.count - cut.count, hist: Hist { sums: [], counts: [] }, best: .None }
+        for value in [best_value(low.slope, low.bend, p), best_value(high.slope, high.bend, p)] {
+            nodes.push(leaf([value]))
+            asks.push(Ask { feature: 0, bin: 0, gaps_left: false, left: 0 })
+        }
+        let can_low = may_split(low, p) && leaves < p.leaves
+        let can_high = may_split(high, p) && leaves < p.leaves
+        // The rows of the smaller side are counted, the rest follows from what is known about both.
+        let is_low_small = low.count <= high.count
+        let small = if is_low_small { low.node } else { high.node }
+        let few = std.num.min(low.count, high.count)
+        let is_wanted = can_low || can_high
+        let is_large = few >= shards.len() * 512
+        let chore = Chore.Divide { node: s.node, cut, output, count: if is_wanted && is_large { .Some(small) } else { .None } }
+        if s.count >= 16384 { each(mut shards, chore) } else { for part in mut shards { do_chore(mut part, chore, is_even) } }
+        if !is_wanted { continue }
+        let counted = if is_large { gathered(shards, cols) } else {
+            let h = empty_hist(cols)
+            for part in shards { part.count(part.order[part.ranges[small].0..part.ranges[small].1], part.slopes_of(output), is_even, mut h) }
+            h
+        }
+        let rest = s.hist
+        add_times(-1.0, counted.sums, mut rest.sums)
+        for k in 0..counted.counts.len() { rest.counts[k] -= counted.counts[k] }
+        if is_low_small {
+            low.hist = move counted
+            high.hist = move rest
+        } else {
+            low.hist = move rest
+            high.hist = move counted
+        }
+        if can_low {
+            low.seek(features, edges, p, is_even)
+            open.push(move low)
+        }
+        if can_high {
+            high.seek(features, edges, p, is_even)
+            open.push(move high)
+        }
+    }
+    each(mut shards, .Finish { output, rate: p.rate, values: [n.value[0] for n in nodes], asks })
+    Tree { nodes }
+}
+
+priv fn may_split(s: Sprout, p: Plan) -> bool { (p.depth == 0 || s.depth < p.depth) && s.count >= 2 * p.leaf && s.bend >= LEAST_BEND }

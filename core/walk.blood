@@ -9,6 +9,8 @@ priv struct Path {
     steps: Vec<Fork>
     /// `width` numbers per step.
     values: Vec<f64>
+    /// Whether a gap goes to the left, per step.
+    gaps: Vec<bool>
 }
 
 /// Lays the tree out level by level, so that the steps near the root, which all rows share, stay close together.
@@ -16,10 +18,12 @@ priv fn path_of(t: Tree) -> Path {
     let order: Vec<u64> = [0]
     let steps: Vec<Fork> = []
     let values: Vec<f64> = []
+    let gaps: Vec<bool> = []
     let i: u64 = 0
     while i < order.len() {
         let n = order[i]
         for v in t.nodes[n].value { values.push(v) }
+        gaps.push(t.nodes[n].left == 0 || t.nodes[n].gaps_left.is_some())
         if t.nodes[n].left == 0 { steps.push(Fork { cut: std.f64.INFINITY, feature: 0, next: i.to_u32() }) }
         else {
             steps.push(Fork { cut: t.nodes[n].cut, feature: t.nodes[n].feature.to_u32(), next: order.len().to_u32() })
@@ -28,7 +32,22 @@ priv fn path_of(t: Tree) -> Path {
         }
         i += 1
     }
-    Path { steps, values }
+    Path { steps, values, gaps }
+}
+
+/// `leaves` for rows with gaps.
+@overflow(wrap) priv fn Path.leaves_with_gaps(p: Path, rows: [f64], cols: u64, mut out: [u32]) {
+    for r in 0..out.len() {
+        let at: u32 = 0
+        while true {
+            let s = p.steps[at.to_u64()]
+            let x = rows[r * cols + s.feature.to_u64()]
+            let to = s.next + (if x <= s.cut || (x != x && p.gaps[at.to_u64()]) { 0u32 } else { 1u32 })
+            if to == at { break }
+            at = to
+        }
+        out[r] = at
+    }
 }
 
 /// The leaf of each row, all of whose numbers are finite. `rows` holds them one after the other, `cols` numbers each.
@@ -79,9 +98,10 @@ priv fn walk(trees: [Tree], x: Matrix, rate: f64, width: u64, mut out: [f64]) {
     while from < x.rows {
         let to = std.num.min(from + ROWS_AT_ONCE, x.rows)
         let rows = x.data[from * x.cols..to * x.cols]
+        let has_gaps = count_gaps(rows) > 0
         for i in 0..paths.len() {
             let size = paths[i].values.len() / paths[i].steps.len()
-            paths[i].leaves(rows, x.cols, mut leaves.slice_mut(0, to - from))
+            if has_gaps { paths[i].leaves_with_gaps(rows, x.cols, mut leaves.slice_mut(0, to - from)) } else { paths[i].leaves(rows, x.cols, mut leaves.slice_mut(0, to - from)) }
             let values: [f64] = paths[i].values
             if size == width { for r in from..to { for k in 0..width { out[r * width + k] += rate * values[leaves[r - from].to_u64() * width + k] } } }
             else { for r in from..to { out[r * width + i % width] += rate * values[leaves[r - from].to_u64()] } }

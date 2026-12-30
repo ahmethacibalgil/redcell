@@ -1,0 +1,109 @@
+namespace redcell
+
+/// Amounts and classes that hang on two numbers, one of them with gaps that mean something, and on a town.
+priv fn many_homes(rows: u64, seed: u64) -> Table fails { Error } {
+    let state = seed
+    let (size, age, town, price, sold): (Vec<f64>, Vec<f64>, Vec<Option<str>>, Vec<f64>, Vec<Option<str>>) = ([], [], [], [], [])
+    for _ in 0..rows {
+        let (s, a, k) = (below(mut state, 2000).to_f64() / 10.0, below(mut state, 500).to_f64() / 10.0, below(mut state, 3))
+        let is_gap = below(mut state, 5) == 0
+        let worth_it = s * 3.0 + (if is_gap { 400.0 } else { -4.0 * a }) + (if k == 0 { 150.0 } else { 0.0 }) + below(mut state, 100).to_f64()
+        size.push(s)
+        age.push(if is_gap { std.f64.NAN } else { a })
+        town.push(.Some(["Oba", "Side", "Kas"][k].clone()))
+        price.push(worth_it)
+        sold.push(.Some(if worth_it < 250.0 { "slow" } else if worth_it < 600.0 { "usual" } else { "fast" }))
+    }
+    let t = Table.new()
+    t.put("size", .Numbers(size))?
+    t.put("age", .Numbers(age))?
+    t.put("town", .Texts(town))?
+    t.put("price", .Numbers(price))?
+    t.put("sold", .Texts(sold))?
+    t
+}
+
+priv fn binned_ways() -> Vec<Training> {
+    [
+        Training { target: "price", learner: .Binned { rounds: 30 }, features: ["size", "age", "town"] }
+        Training { target: "price", learner: .Binned { rounds: 60, rows: 0.6, columns: 0.7, l1: 1.0, l2: 1.0, patience: 3, seed: 4 }, features: ["size", "age", "town"] }
+        Training { target: "sold", learner: .Binned { rounds: 20, depth: 3 }, features: ["size", "age", "town"] }
+        Training { target: "sold", learner: .Binned { rounds: 200, rate: 0.5, rows: 0.5, patience: 2 }, features: ["size", "age", "town"], is_balanced: true }
+    ]
+}
+
+test "binned trees learn, save, open and add up" {
+    let (t, unseen) = (many_homes(3000, 1)?, many_homes(500, 2)?)
+    let odd = ""
+    let ways = binned_ways()
+    for i in 0..ways.len() {
+        let m = train(t, ways[i])?
+        let score = m.score(unseen)?
+        if score < 0.9 { odd.push("score $i $score ") }
+        let text = m.save()
+        let back = open_model(text)?
+        if back.save() != text || back.raw(unseen)? != m.raw(unseen)? { odd.push("saved $i ") }
+        if m.fitted is .Boosted(b) {
+            // Rounds that no longer helped are left out.
+            if ways[i].learner is .Binned { rounds, patience, .. } { if patience > 0 && b.trees.len() >= rounds * b.base.len() { odd.push("all rounds $i ") } }
+            let said = m.raw(unseen)?
+            if ways[i].target == "price" {
+                let e = m.amount_effects(unseen)?
+                for r in 0..unseen.rows {
+                    let start = b.base[0]
+                    for tree in b.trees { start += b.rate * tree.nodes[0].value[0] }
+                    if std.f64.abs(start + e[r * 3] + e[r * 3 + 1] + e[r * 3 + 2] - said.at(r, 0)) > 1e-6 { odd.push("effects $r ") }
+                }
+            }
+        }
+    }
+    assert odd == ""
+}
+
+test "binned trees are the same on one core and on many" {
+    // Enough rows for several shards.
+    let t = many_homes(40000, 3)?
+    let odd = ""
+    let ways = binned_ways()
+    for i in 0..ways.len() {
+        let one = train(t, ways[i])?.save()
+        let all = provide { std.tasks.PoolTasks } { train_wide(t, ways[i])? }
+        if all.save() != one { odd.push("$i ") }
+    }
+    assert odd == ""
+}
+
+test "the rows of a node are those that the questions send there" {
+    let t = many_homes(5000, 5)?
+    let m = train(t, Training { target: "price", learner: .Binned { rounds: 1, rate: 1.0, leaves: 12, leaf: 40 }, features: ["size", "age", "town"] })?
+    let .Boosted(b) = m.fitted else { fail Error.WrongTask }
+    let x = m.recipe.apply(t)?
+    let y = t.numbers("price")?
+    let (sums, counts): (Vec<f64>, Vec<f64>) = (Vec.filled(b.trees[0].nodes.len(), 0.0), Vec.filled(b.trees[0].nodes.len(), 0.0))
+    for r in 0..t.rows { for k in path(b.trees[0], x.row(r)) {
+        sums[k] += y[r] - b.base[0]
+        counts[k] += 1.0
+    } }
+    let odd = ""
+    for k in 0..sums.len() {
+        if counts[k] < 40.0 { odd.push("few in $k ") }
+        if std.f64.abs(b.trees[0].nodes[k].value[0] - sums[k] / counts[k]) > 1e-6 { odd.push("value $k ") }
+    }
+    assert odd == "" && sums.len() == 23
+}
+
+test "odd columns and options do not trap binned trees" {
+    let t = Table.new()
+    t.put("same", .Numbers([1.0 for _ in 0..100u64]))?
+    t.put("large", .Numbers([if i % 2 == 0 { 1e300 } else { -1e300 } for i in 0..100u64]))?
+    t.put("gaps", .Numbers([if i < 99 { std.f64.NAN } else { 1.0 } for i in 0..100u64]))?
+    t.put("y", .Numbers([(i % 2).to_f64() for i in 0..100u64]))?
+    let m = train(t, Training { target: "y", learner: .Binned { rounds: 80 }, features: ["same", "large", "gaps"], scale: .Keep })?
+    assert m.score(t)? > 0.99
+    // No question can be asked: the mean is all there is.
+    assert std.f64.abs(train(t, Training { target: "y", learner: .Binned {}, features: ["same"] })?.raw(t)?.data[0] - 0.5) < 1e-12
+    let odd = ""
+    let bad: Vec<Learner> = [.Binned { rounds: 0 }, .Binned { rate: 0.0 }, .Binned { leaves: 1 }, .Binned { leaf: 0 }, .Binned { bins: 1 }, .Binned { bins: 256 }, .Binned { l1: -1.0 }, .Binned { l2: std.f64.NAN }, .Binned { rows: 0.0 }, .Binned { columns: 1.5 }, .Binned { patience: 1, hold: 1.0 }, .Binned { patience: 1, hold: 0.0 }]
+    for i in 0..bad.len() { if (try train(t, Training { target: "y", learner: bad[i] })).is_ok() { odd.push("$i ") } }
+    assert odd == ""
+}

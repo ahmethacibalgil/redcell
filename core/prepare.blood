@@ -55,10 +55,12 @@ pub fn Table.split(t: Table, o: Split) -> (Table, Table) fails { Error } {
     /// Each of these values gets a column that is 1 where the cell has it.
     values: Vec<str>
     /// The name of its column, if that is not the name of the column it comes from.
-    label: str = ""
+    @std.Json(omit_empty) label: str = ""
     source: Source = .Cell
-    fills: Option<FillsBy> = .None
-    moves: Vec<Move> = []
+    @std.Json(omit_empty) fills: Option<FillsBy> = .None
+    @std.Json(omit_empty) moves: Vec<Move> = []
+    /// Whether gaps stay gaps, for a learner that knows what to do with them.
+    @std.Json(omit_empty) keeps_gaps: Option<bool> = .None
 }
 
 /// How to turn a table into numbers, learned from one table and the same for every other.
@@ -145,11 +147,11 @@ pub fn Recipe.apply(r: Recipe, t: Table) -> Matrix fails { Error } {
         } else if rule.is_number || !(rule.source is .Cell) {
             let v = raw_numbers(rule, t)?
             for i in 0..v.len() { if std.f64.is_infinite(v[i]) { fail .NonFinite { row: i } } }
-            v = filled_numbers(rule, t, move v)?
-            for m in rule.moves { for x in mut v { x = moved(m, x) } }
+            if rule.keeps_gaps.is_none() { v = filled_numbers(rule, t, move v)? }
+            for m in rule.moves { for x in mut v { if x == x { x = moved(m, x) } } }
             for i in 0..v.len() {
                 data[i * width + at] = (v[i] - rule.shift) / rule.scale
-                if !std.f64.is_finite(data[i * width + at]) { fail .NonFinite { row: i } }
+                if !std.f64.is_finite(data[i * width + at]) && v[i] == v[i] { fail .NonFinite { row: i } }
             }
             at += 1
         } else {

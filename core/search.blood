@@ -1,0 +1,414 @@
+/// Finding a good learner and good options for it.
+namespace redcell
+
+/// What makes a model better. More is always better, so misses count as negative.
+@derive(Copy, Eq, Show) pub enum Metric {
+    /// Accuracy for classes, explained variance for amounts.
+    Usual
+    /// Less surprise at the true classes: rewards honest chances.
+    Surprise
+    /// The area under the ROC curve, for more than two classes the mean over them.
+    Area
+    /// The mean F1 of all classes, so that rare ones count as much.
+    F1
+    /// The root of the mean squared miss.
+    RootMiss
+    MeanMiss
+}
+
+/// `score` by another measure. More is better.
+pub fn Model.measure(m: Model, t: Table, by: Metric) -> f64 fails { Error } {
+    let known = t.drop_missing([m.target.clone()])?
+    measured(m.classes, m.raw(known)?, known.data(m.target)?, by)?
+}
+
+priv fn measured(classes: [str], said: Matrix, truth: Data, by: Metric) -> f64 fails { Error } {
+    if said.rows == 0 { fail .Empty }
+    if classes.is_empty() {
+        let .Numbers(y) = truth else { fail .WrongTask }
+        let e = errors(y, said.data)?
+        return match by { .Usual => e.explained, .RootMiss => -e.root, .MeanMiss => -e.mean, _ => fail .WrongTask }
+    }
+    let index = Map.new<str, u64>()
+    for k in 0..classes.len() { index.insert(classes[k].clone(), k) }
+    // A class that the model does not know comes after all others.
+    let y = [index.lookup(plain(truth.at(r))) ?? classes.len() for r in 0..said.rows]
+    let n = said.rows.to_f64()
+    match by {
+        .Surprise => {
+            let total: f64 = 0.0
+            for r in 0..said.rows { total += std.f64.ln(std.f64.max(if y[r] < said.cols { said.at(r, y[r]) } else { 0.0 }, 1e-15)) }
+            total / n
+        }
+        .Area => {
+            let (total, count): (f64, f64) = (0.0, 0.0)
+            for k in (if classes.len() == 2 { 1u64 } else { 0u64 })..classes.len() {
+                let is_it = [v == k for v in y]
+                if !is_it.contains(true) || !is_it.contains(false) { continue }
+                total += area(curve(is_it, [said.at(r, k) for r in 0..said.rows])?)
+                count += 1.0
+            }
+            if count == 0.0 { fail .OneClass }
+            total / count
+        }
+        .Usual | .F1 => {
+            let answers = [top_class(said, r) for r in 0..said.rows]
+            if by == .Usual {
+                let right: f64 = 0.0
+                for r in 0..y.len() { if y[r] == answers[r] { right += 1.0 } }
+                return right / n
+            }
+            let (total, count): (f64, f64) = (0.0, 0.0)
+            for k in 0..classes.len() + 1 {
+                let (hits, all): (f64, f64) = (0.0, 0.0)
+                for r in 0..y.len() {
+                    if y[r] == k && answers[r] == k { hits += 1.0 }
+                    if y[r] == k { all += 1.0 }
+                    if answers[r] == k { all += 1.0 }
+                }
+                if all == 0.0 { continue }
+                total += 2.0 * hits / all
+                count += 1.0
+            }
+            total / count
+        }
+        _ => fail .WrongTask
+    }
+}
+
+priv fn top_class(said: Matrix, r: u64) -> u64 {
+    let best: u64 = 0
+    for k in 1..said.cols { if said.at(r, k) > said.at(r, best) { best = k } }
+    best
+}
+
+pub struct Search {
+    pub folds: Folds = Folds {}
+    pub metric: Metric = .Usual
+    /// With many ways to try, first give all of them few rows, then the better third of them three times as many, and
+    /// so on. Not together with `Folds.time`.
+    pub is_halving: bool = false
+}
+
+/// One way to learn and how well it did.
+pub struct Trial {
+    pub way: Training
+    /// One score per fold. Empty if this way cannot learn from this table.
+    pub scores: Vec<f64>
+    pub score: f64
+    /// How many rows it had, less than all if it was dropped early.
+    pub rows: u64
+}
+
+/// All ways that were tried, the best one first.
+pub struct Board { pub metric: Metric, pub trials: Vec<Trial> }
+
+/// Tests every way on the same folds. Each time all preparation is learned from the training rows alone. The best score of
+/// many is partly luck, so check the winner on rows that were not in `t`.
+pub fn tune(t: Table, ways: [Training], s: Search) -> Board fails { Error } {
+    tuned(t, ways, s) { known, folds, all, jobs => [tried(known, folds, all[j.0], j.1, s.metric) for j in jobs] }?
+}
+
+/// The same as `tune`, on all cores.
+pub fn tune_wide(t: Table, ways: [Training], s: Search) -> Board needs { std.tasks.Tasks } fails { Error } {
+    let metric = s.metric
+    tuned(t, ways, s) { known, folds, all, jobs => std.tasks.par_map_dynamic(jobs, 1) { j => tried(known, folds, all[j.0], j.1, metric) } }?
+}
+
+/// NaN if this way cannot learn from these rows.
+priv fn tried(t: Table, folds: [Fold], way: Training, fold: u64, metric: Metric) -> f64 {
+    let score = try {
+        let m = train(t.take(folds[fold].learn)?, way)?
+        m.measure(t.take(folds[fold].check)?, metric)?
+    }
+    score.ok() ?? std.f64.NAN
+}
+
+priv fn tuned(t: Table, ways: [Training], s: Search, run: (Table, [Fold], [Training], [(u64, u64)]) -> Vec<f64>) -> Board fails { Error } {
+    if ways.is_empty() { fail .Empty }
+    let target = ways[0].target
+    for w in ways { if w.target != target { fail .BadOption { name: "target" } } }
+    let known = t.drop_missing([target.clone()])?
+    let trials = [Trial { way: w.clone(), scores: [], score: std.f64.NAN, rows: 0 } for w in ways]
+    let left = [i for i in 0..ways.len()]
+    let rows = known.rows
+    let order: Vec<u64> = []
+    if s.is_halving && s.folds.time.is_empty() && s.folds.group.is_empty() {
+        order = shuffled(known.rows, s.folds.seed)
+        let count = ways.len()
+        while count > 3 && rows / 3 >= std.num.max(300, 20 * s.folds.count) {
+            rows /= 3
+            count = (count + 2) / 3
+        }
+    }
+    while true {
+        let news = if rows < known.rows { one_round(known.take(order[0..rows])?, ways, left, s, run)? } else { one_round(known, ways, left, s, run)? }
+        for i in 0..left.len() { trials[left[i]] = news[i].clone() }
+        if rows == known.rows { break }
+        left = ranked_trials(trials, left)
+        left.truncate(std.num.max((left.len() + 2) / 3, std.num.min(left.len(), 3)))
+        rows = if rows * 3 + 2 >= known.rows { known.rows } else { rows * 3 }
+    }
+    let best = ranked_trials(trials, [i for i in 0..trials.len()])
+    if trials[best[0]].scores.is_empty() {
+        // Nothing worked. Let the first one say why.
+        let _ = train(known, ways[0])?
+        fail .Empty
+    }
+    Board { metric: s.metric, trials: [trials[i].clone() for i in best] }
+}
+
+/// Tests the ways named in `left` on all rows of `t`. The trials come in that order, even those that failed.
+priv fn one_round(t: Table, ways: [Training], left: [u64], s: Search, run: (Table, [Fold], [Training], [(u64, u64)]) -> Vec<f64>) -> Vec<Trial> fails { Error } {
+    let folds = t.folds(s.folds, stratum(t, ways[0])?)?
+    let jobs: Vec<(u64, u64)> = []
+    for i in left { for f in 0..folds.len() { jobs.push((i, f)) } }
+    let scores = run(t, folds, ways, jobs)
+    let out: Vec<Trial> = []
+    for i in 0..left.len() {
+        let own = scores[i * folds.len()..(i + 1) * folds.len()].to_vec()
+        let is_whole = count_gaps(own) == 0
+        out.push(Trial { way: ways[left[i]].clone(), score: if is_whole { mean(own) } else { std.f64.NAN }, scores: if is_whole { own } else { [] }, rows: t.rows })
+    }
+    out
+}
+
+/// More rows first, then the better score. Those that failed come last.
+priv fn ranked_trials(trials: [Trial], move of: Vec<u64>) -> Vec<u64> {
+    of.sort_by { a, b =>
+        if trials[a].scores.is_empty() != trials[b].scores.is_empty() { if trials[b].scores.is_empty() { .Less } else { .Greater } }
+        else if trials[a].scores.is_empty() { a.cmp(b) }
+        else if trials[a].rows != trials[b].rows { trials[b].rows.cmp(trials[a].rows) }
+        else if trials[a].score > trials[b].score { .Less } else if trials[a].score < trials[b].score { .Greater } else { a.cmp(b) }
+    }
+    of
+}
+
+pub fn Board.table(b: Board) -> Table fails { Error } {
+    let out = Table.new()
+    out.put("learner", .Texts([.Some("${t.way.learner}") for t in b.trials]))?
+    out.put("score", .Numbers([t.score for t in b.trials]))?
+    // How much it depends on the rows.
+    out.put("spread", .Numbers([deviation(t.scores) for t in b.trials]))?
+    out.put("rows", .Numbers([t.rows.to_f64() for t in b.trials]))?
+    out
+}
+
+/// The place between `low` and `high`, where doubling is as far everywhere.
+priv fn within(low: f64, high: f64, at: f64) -> f64 { std.f64.exp(std.f64.ln(low) + (std.f64.ln(high) - std.f64.ln(low)) * at) }
+
+priv fn whole_within(low: f64, high: f64, at: f64) -> u64 { std.f64.round(within(low, high, at)).to_u64() }
+
+/// A learner of the same kind with other options. Each number from 0 to 1 sets one of them within a usual range.
+priv fn learner_at(l: Learner, u: [f64]) -> Learner {
+    match l {
+        .Line { .. } => .Line { alpha: within(0.001, 1000.0, u[0]) }
+        .Lasso { .. } => .Lasso { alpha: within(0.0001, 10.0, u[0]), mix: u[1] }
+        .Huber { .. } => .Huber { alpha: within(0.00001, 10.0, u[0]), reach: 1.05 + 1.95 * u[1] }
+        .Quantile { share, .. } => .Quantile { share, alpha: within(0.00001, 1.0, u[0]) }
+        .Logistic { .. } => .Logistic { alpha: within(0.001, 1000.0, u[0]) }
+        .Neighbors { .. } => .Neighbors { count: whole_within(1.0, 60.0, u[0]) }
+        .Tree { .. } => .Tree { depth: whole_within(2.0, 20.0, u[0]), leaf: whole_within(1.0, 50.0, u[1]) }
+        .Forest { trees, seed, .. } => .Forest { trees, depth: 0, leaf: whole_within(1.0, 30.0, u[0]), seed }
+        .Boost { .. } => .Boost { rounds: whole_within(30.0, 400.0, u[0]), rate: within(0.02, 0.3, u[1]), depth: whole_within(2.0, 7.0, u[2]), leaf: whole_within(1.0, 50.0, u[3]) }
+        .Binned { bins, patience, hold, seed, l1, .. } => .Binned {
+            rounds: whole_within(30.0, 600.0, u[0]), rate: within(0.02, 0.3, u[1]), leaves: whole_within(4.0, 80.0, u[2]), depth: 0, leaf: whole_within(5.0, 80.0, u[3])
+            bins, l1, l2: within(0.001, 30.0, u[4]), rows: 0.5 + 0.5 * u[5], columns: 0.4 + 0.6 * u[6], patience, hold, seed
+        }
+    }
+}
+
+priv const KNOBS: u64 = 7
+
+priv fn part_of_one(mut state: u64) -> f64 { next(mut state).to_f64() / 18446744073709551616.0 }
+
+/// `count` ways to learn like this one with other options, drawn by chance: the first one is `way` itself.
+pub fn vary(way: Training, count: u64, seed: u64) -> Vec<Training> {
+    let state = seed
+    let out: Vec<Training> = []
+    if count > 0 { out.push(way.clone()) }
+    for _ in 1..count {
+        let u = [part_of_one(mut state) for _ in 0..KNOBS]
+        out.push(Training { learner: learner_at(way.learner, u), ..way.clone() })
+    }
+    out
+}
+
+pub struct AutoMl {
+    pub target: str
+    pub metric: Metric = .Usual
+    /// How many ways to try in all.
+    pub budget: u64 = 40
+    pub folds: Folds = Folds {}
+    pub features: Vec<str> = []
+    pub steps: Vec<(str, Step)> = []
+    pub is_class: bool = false
+    pub is_balanced: bool = false
+    /// Whether to join the best few models if that does better than the best one alone.
+    pub may_blend: bool = true
+}
+
+/// What `automl` found: all ways tried, and the best model, trained on all rows.
+pub struct Contest { pub board: Board, pub model: Model }
+
+/// Tries several kinds of learners, then looks for better options near those that did best, and trains the winner on
+/// all rows. The result depends only on the table and the options. Its score is a little too good, as the best of
+/// many was partly lucky: keep some rows apart for the last check.
+pub fn automl(t: Table, o: AutoMl) -> Contest fails { Error } {
+    contest(t, o, { known, folds, all, jobs => [tried(known, folds, all[j.0], j.1, o.metric) for j in jobs] }, { known, folds, all, jobs => [said_by(known, folds, all[j.0], j.1) for j in jobs] })?
+}
+
+/// The same as `automl`, on all cores.
+pub fn automl_wide(t: Table, o: AutoMl) -> Contest needs { std.tasks.Tasks } fails { Error } {
+    let metric = o.metric
+    contest(t, o, { known, folds, all, jobs => std.tasks.par_map_dynamic(jobs, 1) { j => tried(known, folds, all[j.0], j.1, metric) } }, { known, folds, all, jobs => std.tasks.par_map_dynamic(jobs, 1) { j => said_by(known, folds, all[j.0], j.1) } })?
+}
+
+/// What a model says about the rows of a fold that it did not see. Empty if it cannot learn.
+priv fn said_by(t: Table, folds: [Fold], way: Training, fold: u64) -> (Vec<str>, Vec<f64>) {
+    let said = try {
+        let m = train(t.take(folds[fold].learn)?, way)?
+        (m.classes(), m.raw(t.take(folds[fold].check)?)?.data.clone())
+    }
+    said.ok() ?? ([], [])
+}
+
+priv fn contest(t: Table, o: AutoMl, run: (Table, [Fold], [Training], [(u64, u64)]) -> Vec<f64>, say: (Table, [Fold], [Training], [(u64, u64)]) -> Vec<(Vec<str>, Vec<f64>)>) -> Contest fails { Error } {
+    if o.budget == 0 { fail .BadOption { name: "budget" } }
+    let known = t.drop_missing([o.target.clone()])?
+    let base = Training { target: o.target.clone(), learner: .Line {}, features: o.features.clone(), is_class: o.is_class, is_balanced: o.is_balanced, steps: o.steps.clone() }
+    let is_class = !stratum(known, base)?.is_empty()
+    let kinds: Vec<Learner> = if is_class { [.Binned {}, .Logistic {}, .Forest {}] } else { [.Binned {}, .Line {}, .Forest {}, .Lasso { alpha: 0.01 }] }
+    // Comparing with every row takes too long for many of them, and cannot weigh classes.
+    if known.rows <= 20000 && !o.is_balanced { kinds.push(.Neighbors {}) }
+    let s = Search { folds: o.folds.clone(), metric: o.metric }
+    // First each kind as it is.
+    let ways = [Training { learner: k, ..base.clone() } for k in kinds]
+    ways.truncate(o.budget)
+    let places: Vec<Vec<f64>> = [[] for _ in ways]
+    let kind_of = [k for k in 0..ways.len()]
+    let trials: Vec<Trial> = []
+    let state = o.folds.seed ^ 0x9e3779b97f4a7c15
+    let asked: u64 = 0
+    while asked < ways.len() {
+        for x in one_round(known, ways, [i for i in asked..ways.len()], s, run)? { trials.push(x.clone()) }
+        asked = ways.len()
+        // The rest goes to the best kinds: two ways for the first, one for the second, in batches of six.
+        let order = ranked_trials(trials, [i for i in 0..trials.len()])
+        let best: Vec<u64> = []
+        for i in order { if !best.contains(kind_of[i]) && !trials[i].scores.is_empty() { best.push(kind_of[i]) } }
+        if best.is_empty() { break }
+        for i in 0..6u64 {
+            if ways.len() >= o.budget { break }
+            let k = if i % 3 == 2 && best.len() > 1 { best[1] } else { best[0] }
+            let u = next_place(k, kind_of, places, [x.score for x in trials], mut state)
+            ways.push(Training { learner: learner_at(kinds[k], u), ..base.clone() })
+            places.push(move u)
+            kind_of.push(k)
+        }
+    }
+    let order = ranked_trials(trials, [i for i in 0..trials.len()])
+    if trials[order[0]].scores.is_empty() {
+        let _ = train(known, ways[0])?
+        fail .Empty
+    }
+    let board = Board { metric: o.metric, trials: [trials[i].clone() for i in order] }
+    // Joins the best way of up to four kinds, unless the best one alone does as well.
+    let parts: Vec<Training> = []
+    let seen: Vec<u64> = []
+    for i in order { if parts.len() < 4 && !trials[i].scores.is_empty() && !seen.contains(kind_of[i]) {
+        seen.push(kind_of[i])
+        parts.push(trials[i].way.clone())
+    } }
+    if o.may_blend && parts.len() > 1 {
+        let weights = blend_weights(known, parts, s, say)?
+        let used = [k for k in 0..parts.len() if weights[k] > 0.0]
+        if used.len() > 1 {
+            let models: Vec<Model> = []
+            for k in used { models.push(train(known, parts[k])?) }
+            let model = Model { target: o.target.clone(), classes: models[0].classes.clone(), recipe: models[0].recipe.clone(), fitted: .Blended { parts: models.clone(), weights: [weights[k] for k in used] } }
+            return Contest { board, model }
+        }
+        return Contest { board, model: train(known, parts[used[0]])? }
+    }
+    Contest { board, model: train(known, board.trials[0].way)? }
+}
+
+/// Where to look next among the options of kind `k`: near places that did well and far from those that did not (the idea of
+/// tree-structured Parzen estimators). The first few are drawn by chance.
+priv fn next_place(k: u64, kind_of: [u64], places: [Vec<f64>], scores: [f64], mut state: u64) -> Vec<f64> {
+    let own = [i for i in 0..scores.len() if kind_of[i] == k && !places[i].is_empty() && scores[i] == scores[i]]
+    if own.len() < 5 { return [part_of_one(mut state) for _ in 0..KNOBS] }
+    own.sort_by { a, b => if scores[a] > scores[b] { .Less } else if scores[a] < scores[b] { .Greater } else { a.cmp(b) } }
+    let good = std.num.max(own.len() / 4, 2)
+    let best: (f64, Vec<f64>) = (-std.f64.INFINITY, [])
+    for _ in 0..24u64 {
+        let from = own[below(mut state, good)]
+        let u: Vec<f64> = []
+        let worth_it: f64 = 0.0
+        for i in 0..KNOBS {
+            // One in five looks anywhere, so that no corner is forgotten.
+            let x = if below(mut state, 5) == 0 { part_of_one(mut state) } else { std.f64.clamp(places[from][i] + 0.3 * (part_of_one(mut state) + part_of_one(mut state) - 1.0), 0.0, 1.0) }
+            worth_it += std.f64.ln(crowd_at(x, i, own[0..good], places) / crowd_at(x, i, own[good..], places))
+            u.push(x)
+        }
+        if worth_it > best.0 { best = (worth_it, move u) }
+    }
+    best.1.clone()
+}
+
+/// How many of these places lie near `x`, with a little for everywhere.
+priv fn crowd_at(x: f64, i: u64, of: [u64], places: [Vec<f64>]) -> f64 {
+    let sum: f64 = 0.3
+    for k in of {
+        let far = (x - places[k][i]) / 0.15
+        sum += std.f64.exp(-far * far / 2.0)
+    }
+    sum / (of.len().to_f64() + 0.3)
+}
+
+/// How much each way should count in a joint answer. Starts with the best one and adds, 20 times, the one that helps
+/// most on rows that none of them saw.
+priv fn blend_weights(t: Table, ways: [Training], s: Search, say: (Table, [Fold], [Training], [(u64, u64)]) -> Vec<(Vec<str>, Vec<f64>)>) -> Vec<f64> fails { Error } {
+    let folds = t.folds(s.folds, stratum(t, ways[0])?)?
+    let alone: Vec<f64> = Vec.filled(ways.len(), 0.0)
+    alone[0] = 1.0
+    let jobs: Vec<(u64, u64)> = []
+    for i in 0..ways.len() { for f in 0..folds.len() { jobs.push((i, f)) } }
+    let said = say(t, folds, ways, jobs)
+    let truths: Vec<Data> = []
+    for f in folds {
+        let part = t.take(f.check)?
+        truths.push(part.columns[column_at(part, ways[0].target)?].data.clone())
+    }
+    // All ways must know the same classes in the same fold.
+    for i in 0..ways.len() { for f in 0..folds.len() { if said[i * folds.len() + f].0 != said[f].0 || said[i * folds.len() + f].1.len() != said[f].1.len() || said[f].1.is_empty() { return alone } } }
+    let sums = [said[f].1.clone() for f in 0..folds.len()]
+    let counts = alone.clone()
+    let n: f64 = 1.0
+    let now = blend_score(sums, n, said, truths, s.metric)?
+    for _ in 0..20u64 {
+        let best: (f64, u64) = (now, ways.len())
+        for i in 0..ways.len() {
+            let more = sums.clone()
+            for f in 0..folds.len() { add_times(1.0, said[i * folds.len() + f].1, mut more[f]) }
+            let score = blend_score(more, n + 1.0, said, truths, s.metric)?
+            if score > best.0 + 1e-9 { best = (score, i) }
+        }
+        if best.1 == ways.len() { break }
+        for f in 0..folds.len() { add_times(1.0, said[best.1 * folds.len() + f].1, mut sums[f]) }
+        counts[best.1] += 1.0
+        n += 1.0
+        now = best.0
+    }
+    [c / n for c in counts]
+}
+
+priv fn blend_score(sums: [Vec<f64>], n: f64, said: [(Vec<str>, Vec<f64>)], truths: [Data], by: Metric) -> f64 fails { Error } {
+    let total: f64 = 0.0
+    for f in 0..sums.len() {
+        let width = std.num.max(said[f].0.len(), 1)
+        total += measured(said[f].0, Matrix { rows: sums[f].len() / width, cols: width, data: [std.f64.min(v / n, if said[f].0.is_empty() { std.f64.INFINITY } else { 1.0 }) for v in sums[f]] }, truths[f], by)?
+    }
+    total / sums.len().to_f64()
+}

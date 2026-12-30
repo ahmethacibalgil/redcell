@@ -1,0 +1,77 @@
+/// Ways to keep rows apart for testing, so that a score tells how a model does on rows it never saw.
+namespace redcell
+
+pub struct Folds {
+    pub count: u64 = 5
+    pub seed: u64 = 0
+    /// Rows with the same value in this column, such as a customer, stay together.
+    pub group: str = ""
+    /// Each part is tested by models that only saw rows with earlier values in this column, such as a date.
+    pub time: str = ""
+    /// So many rows before each test are left out. For answers that take time to become known.
+    pub gap: u64 = 0
+}
+
+/// Which rows to learn from and which to test on.
+pub struct Fold { pub learn: Vec<u64>, pub check: Vec<u64> }
+
+/// The column whose values every fold should have in the same shares: the target if it is a class.
+priv fn stratum(t: Table, o: Training) -> str fails { Error } {
+    if o.is_class || !(t.data(o.target)? is .Numbers(_)) { o.target.clone() } else { "" }
+}
+
+/// Divides the rows into `count` tests. Without a group or time, the values of the column `even` are spread
+/// evenly over them, unless it is empty.
+pub fn Table.folds(t: Table, f: Folds, even: str) -> Vec<Fold> fails { Error } {
+    if f.count < 2 || f.count > t.rows { fail .BadOption { name: "folds" } }
+    let out: Vec<Fold> = []
+    if !f.time.is_empty() {
+        if !f.group.is_empty() { fail .BadOption { name: "group" } }
+        let d = t.data(f.time)?
+        for r in 0..t.rows { if d.is_missing(r) { fail .BadCell { name: f.time.clone(), row: r } } }
+        let order = sort_rows_by(sort_keys(d, .Up), [r for r in 0..t.rows])
+        let size = t.rows / (f.count + 1)
+        for k in 0..f.count {
+            let from = t.rows - (f.count - k) * size
+            // Rows of the same time as the first tested one are not earlier.
+            let end = from
+            while end > 0 && d.at(order[end - 1]) == d.at(order[from]) { end -= 1 }
+            if size == 0 || end <= f.gap { fail .BadOption { name: "gap" } }
+            out.push(Fold { learn: order[0..end - f.gap].to_vec(), check: order[from..from + size].to_vec() })
+        }
+        return out
+    }
+    if f.gap > 0 { fail .BadOption { name: "gap" } }
+    let of_row: Vec<u64> = Vec.filled(t.rows, 0)
+    let order: Vec<u64> = []
+    let state = f.seed
+    if !f.group.is_empty() {
+        let groups = grouped(t, [column_at(t, f.group)?])
+        if groups.len() < f.count { fail .BadOption { name: "folds" } }
+        // The largest group goes to the smallest part, and so on down. Equal ones come in a drawn order.
+        let ranks_of = shuffled(groups.len(), next(mut state))
+        ranks_of.sort_by { a, b => groups[b].len().cmp(groups[a].len()) }
+        let sizes: Vec<u64> = Vec.filled(f.count, 0)
+        for g in ranks_of {
+            let least: u64 = 0
+            for k in 1..f.count { if sizes[k] < sizes[least] { least = k } }
+            sizes[least] += groups[g].len()
+            for r in groups[g] { of_row[r] = least }
+        }
+        order = [r for r in 0..t.rows]
+    } else {
+        let groups: Vec<Vec<u64>> = if even.is_empty() { [[i for i in 0..t.rows]] } else { grouped(t, [column_at(t, even)?]) }
+        for g in groups { for i in shuffled(g.len(), next(mut state)) { order.push(g[i]) } }
+        for i in 0..order.len() { of_row[order[i]] = i % f.count }
+    }
+    for k in 0..f.count { out.push(Fold { learn: [r for r in order if of_row[r] != k], check: [r for r in order if of_row[r] == k] }) }
+    out
+}
+
+/// `cross_check` with other ways to divide the rows. Rows without an answer are left out.
+pub fn cross_check_by(t: Table, o: Training, f: Folds) -> Vec<f64> fails { Error } {
+    let known = t.drop_missing([o.target.clone()])?
+    let out: Vec<f64> = []
+    for part in known.folds(f, stratum(known, o)?)? { out.push(train(known.take(part.learn)?, o)?.score(known.take(part.check)?)?) }
+    out
+}

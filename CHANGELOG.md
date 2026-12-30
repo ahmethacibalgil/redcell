@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Bef
 ## [Unreleased]
 
 ### Added
+- `automl` tries several learners and options and gives the best model, or a few joined. `tune` does the same for ways of your own, `vary` draws them. Both have a `_wide` form for all cores with the same result.
+- `Folds`: tests by group or in the order of time, for `cross_check_by`, `tune` and `automl`. `measure` scores by surprise, area, F1 or misses.
+- `calibrate` makes chances come true as often as they say. `learn_margins` and `train_with_margins` give `intervals` for amounts and `likely` classes that hold in a promised share of cases.
+- `find_clusters`, `find_axes` and `find_odd` for rows without a target.
+- `Binned`: boosted trees on up to 255 bins per feature, with gaps as they are, sampling, `l1`, `l2` and stopping early. The same model on one core and on all.
+- `Lasso` (with elastic net), `Huber` and `Quantile` lines, and `Training.is_balanced` for rare classes.
 - Windows: `rolling`, `running`, `smooth`, `lag`, `lead`, `change`, `growth`, `rank` and `group_value`, each within groups if wanted.
 - `dates`, `days_between` and `circle` make numbers out of dates and times.
 - `welch`, `mann_whitney`, `chi_square`, `anova` and `kolmogorov` tell whether groups differ, `mean_range` and `difference_range` by how much.

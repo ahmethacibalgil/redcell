@@ -2,7 +2,7 @@
 Development only: python tools/bench.py [rows]"""
 import os, sys, time, numpy as np, pandas as pd
 from sklearn.linear_model import LogisticRegression, Ridge
-from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
+from sklearn.ensemble import GradientBoostingClassifier, HistGradientBoostingClassifier, HistGradientBoostingRegressor, RandomForestClassifier
 from sklearn.preprocessing import StandardScaler, OneHotEncoder
 from sklearn.compose import make_column_transformer
 from sklearn.pipeline import make_pipeline
@@ -35,6 +35,10 @@ s = t.head(10000)
 lap("forest, 10000 rows", lambda: model(RandomForestClassifier(100, n_jobs=1)).fit(s[X], s.label))
 lap("forest on all cores", lambda: model(RandomForestClassifier(100, n_jobs=-1)).fit(s[X], s.label))
 lap("boost, 10000 rows", lambda: model(GradientBoostingClassifier(n_estimators=50, max_depth=3)).fit(s[X], s.label))
+lap("binned boost, all cores", lambda: model(HistGradientBoostingClassifier(early_stopping=False)).fit(t[X], t.label))
+lap("binned boost for amounts", lambda: make_pipeline(make_column_transformer((StandardScaler(), ["b", "c"]), (OneHotEncoder(), ["city", "label"])), HistGradientBoostingRegressor(early_stopping=False)).fit(t[X[1:] + ["label"]], t.a))
+from threadpoolctl import threadpool_limits
+with threadpool_limits(1): lap("binned boost, one core", lambda: model(HistGradientBoostingClassifier(early_stopping=False)).fit(t[X], t.label))
 fit = model(RandomForestClassifier(100, n_jobs=1)).fit(s[X], s.label)
 lap("forest answers", lambda: fit.predict(t[X]))
 lap("logistic, 4 classes", lambda: make_pipeline(StandardScaler(), LogisticRegression()).fit(t[["a", "b", "c"]], t.city))

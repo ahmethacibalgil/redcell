@@ -1,0 +1,419 @@
+/// Finding structure in rows without a target: groups, main directions and rows unlike all others.
+namespace redcell
+
+pub struct Clustering {
+    /// The columns to compare. None listed means all.
+    pub features: Vec<str> = []
+    pub count: u64 = 8
+    /// How many starts to try. The best one is kept.
+    pub tries: u64 = 3
+    pub scale: Scale = .Standard
+    pub seed: u64 = 0
+}
+
+/// Groups of similar rows. Give it raw tables.
+pub struct Clusters {
+    priv recipe: Recipe
+    priv centres: Matrix
+    /// The sum of the squared distances to the centres.
+    pub spread: f64
+    /// How many of the rows it was found in belong to each group.
+    pub sizes: Vec<u64>
+}
+
+/// Starts at `count` rows that lie far apart, drawn by their squared distance to those already chosen (k-means++).
+priv fn far_rows(x: Matrix, count: u64, mut state: u64) -> Matrix {
+    // A few draws per centre, of which the best one counts.
+    let draws = 2 + std.f64.ln(count.to_f64()).to_u64()
+    let first = below(mut state, x.rows)
+    let data: Vec<f64> = []
+    for v in x.row(first) { data.push(v) }
+    let far = [distance(x.row(r), x.row(first)) for r in 0..x.rows]
+    for _ in 1..count {
+        let total: f64 = 0.0
+        for d in far { total += d }
+        let best: (f64, u64) = (std.f64.INFINITY, 0)
+        for _ in 0..draws {
+            let left = next(mut state).to_f64() / 18446744073709551616.0 * total
+            let pick = x.rows - 1
+            for r in 0..x.rows {
+                left -= far[r]
+                if left < 0.0 {
+                    pick = r
+                    break
+                }
+            }
+            let sum: f64 = 0.0
+            for r in 0..x.rows { sum += std.f64.min(far[r], distance(x.row(r), x.row(pick))) }
+            if sum < best.0 { best = (sum, pick) }
+        }
+        for v in x.row(best.1) { data.push(v) }
+        for r in 0..x.rows { far[r] = std.f64.min(far[r], distance(x.row(r), x.row(best.1))) }
+    }
+    Matrix { rows: count, cols: x.cols, data }
+}
+
+@inline priv fn distance(a: [f64], b: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    if a.len() == b.len() { for i in 0..a.len() { sum += (a[i] - b[i]) * (a[i] - b[i]) } }
+    sum
+}
+
+/// The nearest centre and the squared distance to it.
+@inline priv fn nearest_centre(row: [f64], centres: Matrix) -> (u64, f64) {
+    let best: (u64, f64) = (0, std.f64.INFINITY)
+    for k in 0..centres.rows {
+        let d = distance(row, centres.row(k))
+        if d < best.1 { best = (k, d) }
+    }
+    best
+}
+
+/// Moves the centres until no row changes its group (Lloyd's method). Bounds on the distances, as Hamerly found
+/// them, spare most of the comparisons. Gives the group of each row and the squared distances added up.
+priv fn settle(x: Matrix, mut centres: Matrix) -> (Vec<u64>, f64) {
+    let (n, p, count) = (x.rows, x.cols, centres.rows)
+    let of_row: Vec<u64> = Vec.filled(n, 0)
+    // The own centre is no farther than `near`, and no other one nearer than `others`.
+    let (near, others): (Vec<f64>, Vec<f64>) = (Vec.filled(n, 0.0), Vec.filled(n, 0.0))
+    let (sums, sizes): (Vec<f64>, Vec<f64>) = (Vec.filled(count * p, 0.0), Vec.filled(count, 0.0))
+    for r in 0..n {
+        let (k, a, b) = two_nearest(x.row(r), centres)
+        of_row[r] = k
+        near[r] = a
+        others[r] = b
+        sizes[k] += 1.0
+        for i in 0..p { sums[k * p + i] += x.data[r * p + i] }
+    }
+    for _ in 0..300u64 {
+        // A group that lost all its rows starts again at the row farthest from its centre.
+        for k in 0..count {
+            if sizes[k] > 0.0 { continue }
+            let far: u64 = 0
+            for r in 1..n { if near[r] > near[far] && sizes[of_row[r]] > 1.0 { far = r } }
+            if sizes[of_row[far]] <= 1.0 { continue }
+            let old = of_row[far]
+            for i in 0..p {
+                sums[old * p + i] -= x.data[far * p + i]
+                sums[k * p + i] = x.data[far * p + i]
+            }
+            sizes[old] -= 1.0
+            sizes[k] = 1.0
+            of_row[far] = k
+            near[far] = 0.0
+            others[far] = 0.0
+        }
+        let moves: Vec<f64> = []
+        for k in 0..count {
+            let moved_by: f64 = 0.0
+            for i in 0..p {
+                let to = if sizes[k] > 0.0 { sums[k * p + i] / sizes[k] } else { centres.data[k * p + i] }
+                moved_by += (to - centres.data[k * p + i]) * (to - centres.data[k * p + i])
+                centres.data[k * p + i] = to
+            }
+            moves.push(std.f64.sqrt(moved_by))
+        }
+        let (first, second, farthest): (f64, f64, u64) = (0.0, 0.0, 0)
+        for k in 0..count {
+            if moves[k] > first {
+                second = first
+                first = moves[k]
+                farthest = k
+            } else if moves[k] > second { second = moves[k] }
+        }
+        if first == 0.0 { break }
+        // Half the way to the next centre: a row within that is surely in the right group.
+        let halves: Vec<f64> = []
+        for k in 0..count {
+            let least = std.f64.INFINITY
+            for q in 0..count { if q != k { least = std.f64.min(least, distance(centres.row(k), centres.row(q))) } }
+            halves.push(std.f64.sqrt(least) / 2.0)
+        }
+        let changed: u64 = 0
+        for r in 0..n {
+            let k = of_row[r]
+            near[r] += moves[k]
+            others[r] -= if k == farthest { second } else { first }
+            // Rounding must not make a bound look better than it is.
+            let safe = std.f64.max(halves[k], others[r]) * (1.0 - 1e-12)
+            if near[r] <= safe { continue }
+            near[r] = std.f64.sqrt(distance(x.row(r), centres.row(k)))
+            if near[r] <= safe { continue }
+            let (to, a, b) = two_nearest(x.row(r), centres)
+            near[r] = a
+            others[r] = b
+            if to == k { continue }
+            changed += 1
+            of_row[r] = to
+            sizes[k] -= 1.0
+            sizes[to] += 1.0
+            for i in 0..p {
+                sums[k * p + i] -= x.data[r * p + i]
+                sums[to * p + i] += x.data[r * p + i]
+            }
+        }
+        if changed == 0 { break }
+    }
+    let total: f64 = 0.0
+    for r in 0..n { total += distance(x.row(r), centres.row(of_row[r])) }
+    (of_row, total)
+}
+
+/// The nearest centre, how far it is, and how far the next one is.
+priv fn two_nearest(row: [f64], centres: Matrix) -> (u64, f64, f64) {
+    let (k, a, b): (u64, f64, f64) = (0, std.f64.INFINITY, std.f64.INFINITY)
+    for q in 0..centres.rows {
+        let d = distance(row, centres.row(q))
+        if d < a {
+            b = a
+            a = d
+            k = q
+        } else if d < b { b = d }
+    }
+    (k, std.f64.sqrt(a), std.f64.sqrt(b))
+}
+
+/// Divides the rows into `count` groups of similar rows (k-means). More groups always fit better: compare
+/// `silhouette` to choose how many. Gaps count as the middle value.
+pub fn find_clusters(t: Table, o: Clustering) -> Clusters fails { Error } {
+    if o.count == 0 || o.count > t.rows { fail .BadOption { name: "count" } }
+    if o.tries == 0 { fail .BadOption { name: "tries" } }
+    let recipe = Recipe.learn(t, if o.features.is_empty() { t.names() } else { o.features.clone() }, o.scale)?
+    let x = recipe.apply(t)?
+    if x.rows > MOST_NUMBERS / o.count { fail .TooLarge { most: MOST_NUMBERS } }
+    let state = o.seed
+    let best = Clusters { recipe, centres: Matrix { rows: 0, cols: x.cols, data: [] }, spread: std.f64.INFINITY, sizes: [] }
+    for _ in 0..o.tries {
+        let centres = far_rows(x, o.count, mut state)
+        let (of_row, total) = settle(x, mut centres)
+        if total < best.spread || best.sizes.is_empty() {
+            best.centres = move centres
+            best.spread = total
+            best.sizes = Vec.filled(o.count, 0)
+            for k in of_row { best.sizes[k] += 1 }
+        }
+    }
+    best
+}
+
+/// The group of each row, from 0.
+pub fn Clusters.predict(c: Clusters, t: Table) -> Vec<u64> fails { Error } {
+    let x = c.recipe.apply(t)?
+    [nearest_centre(x.row(r), c.centres).0 for r in 0..x.rows]
+}
+
+/// What makes each group different: one row per group with its size and how far its centre is from the mean of all
+/// rows, in the scale of `Clustering.scale`. A text column has one number per text.
+pub fn Clusters.table(c: Clusters) -> Table fails { Error } {
+    let out = Table.new()
+    out.put("cluster", .Numbers([k.to_f64() for k in 0..c.sizes.len()]))?
+    out.put("rows", .Numbers([n.to_f64() for n in c.sizes]))?
+    let names = c.recipe.names()
+    for i in 0..names.len() { add(mut out, names[i], .Numbers([c.centres.at(k, i) for k in 0..c.sizes.len()]))? }
+    out
+}
+
+/// How well the groups are set apart, from -1 to 1: for each row, how much nearer its own group is than the next
+/// one. Near 0 the groups run into each other. Looks at up to `most` rows, as every pair of them is compared.
+pub fn Clusters.silhouette(c: Clusters, t: Table, most: u64) -> f64 fails { Error } {
+    if t.rows > most { return c.silhouette(t.sample(most, 0)?, most)? }
+    let x = c.recipe.apply(t)?
+    let of_row = [nearest_centre(x.row(r), c.centres).0 for r in 0..x.rows]
+    let sizes: Vec<f64> = Vec.filled(c.centres.rows, 0.0)
+    for k in of_row { sizes[k] += 1.0 }
+    let there: u64 = 0
+    for n in sizes { if n > 0.0 { there += 1 } }
+    if there < 2 { fail .OneClass }
+    let total: f64 = 0.0
+    for r in 0..x.rows {
+        let own = of_row[r]
+        if sizes[own] < 2.0 { continue }
+        let far: Vec<f64> = Vec.filled(sizes.len(), 0.0)
+        for q in 0..x.rows { far[of_row[q]] += std.f64.sqrt(distance(x.row(r), x.row(q))) }
+        let inside = far[own] / (sizes[own] - 1.0)
+        let outside = std.f64.INFINITY
+        for k in 0..sizes.len() { if k != own && sizes[k] > 0.0 { outside = std.f64.min(outside, far[k] / sizes[k]) } }
+        let larger = std.f64.max(inside, outside)
+        if larger > 0.0 { total += (outside - inside) / larger }
+    }
+    total / x.rows.to_f64()
+}
+
+/// The directions in which the rows differ most.
+pub struct Axes {
+    priv recipe: Recipe
+    /// One direction per row.
+    priv directions: Matrix
+    priv shifts: Vec<f64>
+    /// The share of all variation that each direction holds.
+    pub shares: Vec<f64>
+}
+
+/// The `count` directions that hold the most variation (principal components). With `.Standard` every column counts the
+/// same whatever its unit.
+pub fn find_axes(t: Table, features: [str], count: u64, scale: Scale) -> Axes fails { Error } {
+    let recipe = Recipe.learn(t, if features.is_empty() { t.names() } else { features.to_vec() }, scale)?
+    let x = recipe.apply(t)?
+    if count == 0 || count > x.cols { fail .BadOption { name: "count" } }
+    if x.cols > MOST_WEIGHTS { fail .TooWide { weights: x.cols } }
+    let own = columns_of(x)
+    let shifts = centre(mut own)
+    let p = x.cols
+    let table = products_of(own, [])
+    for i in 0..p { for j in 0..i { table[j * p + i] = table[i * p + j] } }
+    let all: f64 = 0.0
+    for i in 0..p { all += table[i * p + i] }
+    if !(all > 0.0) { fail .Empty }
+    let (sizes, turns) = turned(move table, p)
+    let order = [i for i in 0..p]
+    order.sort_by { a, b => if sizes[a] > sizes[b] { .Less } else if sizes[a] < sizes[b] { .Greater } else { a.cmp(b) } }
+    let data: Vec<f64> = []
+    let shares: Vec<f64> = []
+    for k in order[0..count] {
+        shares.push(std.f64.max(sizes[k], 0.0) / all)
+        // A direction and its opposite say the same. The largest weight is made positive.
+        let top: f64 = 0.0
+        for i in 0..p { if std.f64.abs(turns[i * p + k]) > std.f64.abs(top) + 1e-12 { top = turns[i * p + k] } }
+        for i in 0..p { data.push(if top < 0.0 { -turns[i * p + k] } else { turns[i * p + k] }) }
+    }
+    Axes { recipe, directions: Matrix { rows: count, cols: p, data }, shifts, shares }
+}
+
+/// The sizes and directions of a symmetric table, by turning two axes at a time until nothing is left beside the
+/// diagonal (Jacobi's method). The directions are the columns of the second one.
+priv fn turned(move a: Vec<f64>, p: u64) -> (Vec<f64>, Vec<f64>) {
+    let v: Vec<f64> = Vec.filled(p * p, 0.0)
+    for i in 0..p { v[i * p + i] = 1.0 }
+    let whole: f64 = 0.0
+    for x in a { whole += x * x }
+    for _ in 0..60u64 {
+        let off: f64 = 0.0
+        for i in 0..p { for j in 0..i { off += a[i * p + j] * a[i * p + j] } }
+        if off <= 1e-30 * whole { break }
+        for i in 0..p { for j in i + 1..p {
+            let beside = a[i * p + j]
+            if std.f64.abs(beside) <= 1e-300 { continue }
+            let lean = (a[j * p + j] - a[i * p + i]) / (2.0 * beside)
+            let t = (if lean >= 0.0 { 1.0 } else { -1.0 }) / (std.f64.abs(lean) + std.f64.sqrt(lean * lean + 1.0))
+            let c = 1.0 / std.f64.sqrt(t * t + 1.0)
+            let s = t * c
+            for k in 0..p {
+                let (x, y) = (a[k * p + i], a[k * p + j])
+                a[k * p + i] = c * x - s * y
+                a[k * p + j] = s * x + c * y
+            }
+            for k in 0..p {
+                let (x, y) = (a[i * p + k], a[j * p + k])
+                a[i * p + k] = c * x - s * y
+                a[j * p + k] = s * x + c * y
+            }
+            for k in 0..p {
+                let (x, y) = (v[k * p + i], v[k * p + j])
+                v[k * p + i] = c * x - s * y
+                v[k * p + j] = s * x + c * y
+            }
+        } }
+    }
+    ([a[i * p + i] for i in 0..p], v)
+}
+
+/// Where each row lies along the directions, as the columns `axis 1`, `axis 2` and so on.
+pub fn Axes.apply(a: Axes, t: Table) -> Table fails { Error } {
+    let x = a.recipe.apply(t)?
+    let out = Table.new()
+    for k in 0..a.directions.rows {
+        let along = a.directions.row(k)
+        let start: f64 = 0.0
+        for i in 0..x.cols { start -= along[i] * a.shifts[i] }
+        out.put("axis ${k + 1}", .Numbers([start + sum_of_products(along, x.row(r)) for r in 0..x.rows]))?
+    }
+    out
+}
+
+/// How much each column goes into each direction.
+pub fn Axes.table(a: Axes) -> Table fails { Error } {
+    let out = Table.new()
+    out.put("column", .Texts([.Some(n.clone()) for n in a.recipe.names()]))?
+    for k in 0..a.directions.rows { out.put("axis ${k + 1}", .Numbers(a.directions.row(k).to_vec()))? }
+    out
+}
+
+/// Tells how unlike the others a row is.
+pub struct Oddness {
+    priv recipe: Recipe
+    priv trees: Vec<Tree>
+    priv rows: u64
+}
+
+/// Learns what usual rows look like: trees that ask random questions need few of them to set an odd row apart
+/// (isolation forest). Each of the `trees` looks at 256 rows. 100 trees are usual.
+pub fn find_odd(t: Table, features: [str], trees: u64, seed: u64) -> Oddness fails { Error } {
+    if trees == 0 { fail .BadOption { name: "trees" } }
+    if t.rows < 2 { fail .Empty }
+    let recipe = Recipe.learn(t, if features.is_empty() { t.names() } else { features.to_vec() }, .Keep)?
+    let x = recipe.apply(t)?
+    let rows = std.num.min(x.rows, 256)
+    let deepest: u64 = 0
+    while (1u64 << deepest) < rows { deepest += 1 }
+    let out: Vec<Tree> = []
+    for s in tree_seeds(trees, seed) {
+        let state = s
+        // Different rows, drawn without looking at all of them.
+        let seen = Set.new<u64>()
+        let own: Vec<u64> = []
+        while own.len() < rows {
+            let r = below(mut state, x.rows)
+            if seen.insert(r) { own.push(r) }
+        }
+        let nodes: Vec<Node> = [leaf([usual_path(rows)])]
+        let open: Vec<(u64, u64, Vec<u64>)> = [(0, 0, move own)]
+        while open.try_pop() is .Some((at, depth, here)) {
+            nodes[at].value[0] = depth.to_f64() + usual_path(here.len())
+            if depth >= deepest || here.len() < 2 { continue }
+            // A column in which these rows are all the same cannot tell them apart.
+            let useful: Vec<(u64, f64, f64)> = []
+            for f in 0..x.cols {
+                let (low, high) = (std.f64.INFINITY, -std.f64.INFINITY)
+                for r in here {
+                    low = std.f64.min(low, x.at(r, f))
+                    high = std.f64.max(high, x.at(r, f))
+                }
+                if low < high { useful.push((f, low, high)) }
+            }
+            if useful.is_empty() { continue }
+            let (f, low, high) = useful[below(mut state, useful.len())]
+            let part = next(mut state).to_f64() / 18446744073709551616.0
+            let cut = low * (1.0 - part) + high * part
+            if cut >= high { cut = low }
+            let (a, b): (Vec<u64>, Vec<u64>) = ([], [])
+            for r in here { if x.at(r, f) <= cut { a.push(r) } else { b.push(r) } }
+            let left = nodes.len()
+            nodes.push(leaf([0.0]))
+            nodes.push(leaf([0.0]))
+            nodes[at].feature = f
+            nodes[at].cut = cut
+            nodes[at].left = left
+            nodes[at].right = left + 1
+            open.push((left, depth + 1, move a))
+            open.push((left + 1, depth + 1, move b))
+        }
+        out.push(Tree { nodes })
+    }
+    Oddness { recipe, trees: out, rows }
+}
+
+/// How many questions it takes on average to find one of `n` rows in a tree grown by chance.
+priv fn usual_path(n: u64) -> f64 {
+    if n < 2 { return 0.0 }
+    if n == 2 { return 1.0 }
+    let m = n.to_f64()
+    2.0 * (std.f64.ln(m - 1.0) + 0.5772156649015329) - 2.0 * (m - 1.0) / m
+}
+
+/// From 0 to 1: about 0.5 or less is usual, and the nearer to 1 the odder.
+pub fn Oddness.scores(o: Oddness, t: Table) -> Vec<f64> fails { Error } {
+    let x = o.recipe.apply(t)?
+    let depth: Vec<f64> = Vec.filled(x.rows, 0.0)
+    walk(o.trees, x, 1.0 / o.trees.len().to_f64(), 1, mut depth)
+    [std.f64.exp(-d / usual_path(o.rows) * std.f64.ln(2.0)) for d in depth]
+}

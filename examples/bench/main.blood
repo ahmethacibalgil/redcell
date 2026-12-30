@@ -45,6 +45,12 @@ pub fn main() -> u8 fails { redcell.Error, std.sys.IoError } {
         start = lap("forest on all cores", start)?
         let _ = redcell.train(small, redcell.Training { target: "label", learner: .Boost { rounds: 50, depth: 3 } })?
         start = lap("boost, 10000 rows", start)?
+        let _ = redcell.train_wide(t, redcell.Training { target: "label", learner: .Binned {} })?
+        start = lap("binned boost, all cores", start)?
+        let _ = redcell.train_wide(t, redcell.Training { target: "a", learner: .Binned {} })?
+        start = lap("binned boost for amounts", start)?
+        let _ = redcell.train(t, redcell.Training { target: "label", learner: .Binned {} })?
+        start = lap("binned boost, one core", start)?
         let forest = redcell.train(small, redcell.Training { target: "label", learner: .Forest { trees: 100 } })?
         start = std.perf.now_ns()
         let _ = forest.predict(t)?

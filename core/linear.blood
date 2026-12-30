@@ -48,24 +48,14 @@ priv fn fit_ridge(x: Matrix, y: [f64], alpha: f64) -> Lines fails { Error } {
     if !(alpha >= 0.0 && std.f64.is_finite(alpha)) { fail .BadOption { name: "alpha" } }
     let p = x.cols
     if p > MOST_WEIGHTS { fail .TooWide { weights: p } }
-    let middle: Vec<f64> = Vec.filled(p, 0.0)
-    for j in 0..p { middle[j] = mean([x.at(r, j) for r in 0..x.rows]) }
+    let own = columns_of(x)
+    let means = centre(mut own)
     let my = mean(y)
-    let a: Vec<f64> = Vec.filled(p * p, 0.0)
-    let b: Vec<f64> = Vec.filled(p, 0.0)
-    for r in 0..x.rows {
-        for i in 0..p {
-            let xi = x.at(r, i) - middle[i]
-            b[i] += xi * (y[r] - my)
-            for j in 0..i + 1 { a[i * p + j] += xi * (x.at(r, j) - middle[j]) }
-        }
-    }
+    let a = products_of(own, [])
+    let b = against(own, [v - my for v in y])
     for i in 0..p { a[i * p + i] += alpha }
     solve(mut a, mut b)?
-    let shift = my
-    for i in 0..p { shift -= b[i] * middle[i] }
-    if !std.f64.is_finite(shift) || !are_finite(b) { fail .Singular }
-    Lines { weights: Matrix { rows: 1, cols: p, data: b }, shifts: [shift] }
+    line_from(move b, means, my)?
 }
 
 priv fn sigmoid(z: f64) -> f64 {
@@ -90,20 +80,20 @@ priv fn line_chances(m: Lines, x: [f64]) -> Vec<f64> {
     [v / total for v in z]
 }
 
-/// Logistic regression by Newton's method. `y` holds classes from 0 up to `classes`.
-priv fn fit_logistic(x: Matrix, y: [u64], classes: u64, alpha: f64) -> Lines fails { Error } {
+/// Logistic regression by Newton's method. `y` holds classes from 0 up to `classes`, whose rows count `weights` times.
+priv fn fit_logistic(x: Matrix, y: [u64], classes: u64, weights: [f64], alpha: f64) -> Lines fails { Error } {
     if !(alpha > 0.0 && std.f64.is_finite(alpha)) { fail .BadOption { name: "alpha" } }
     let outputs: u64 = if classes == 2 { 1 } else { classes }
     let (p, wide) = (x.cols, x.cols + 1)
     let n = outputs * wide
     if n > MOST_WEIGHTS { fail .TooWide { weights: n } }
-    if outputs == 1 { return fit_two_classes(x, y, alpha)? }
+    if outputs == 1 { return fit_two_classes(x, y, weights, alpha)? }
     // Every row gets a 1 at its end, for the shift.
     let wide_x = with_ones(x)
     let w: Vec<f64> = Vec.filled(n, 0.0)
     let chances: Vec<f64> = Vec.filled(x.rows * outputs, 0.0)
     let tried_chances = chances.clone()
-    let now = surprise(w, wide_x, wide, y, alpha, mut chances)
+    let now = surprise(w, wide_x, wide, y, weights, alpha, mut chances)
     let bend: Vec<f64> = Vec.filled(n * n, 0.0)
     // What one row adds for two classes is the same table of products each time, times a weight. The chances of a
     // row add up to 1, so the tables for the last class follow from the others.
@@ -122,11 +112,11 @@ priv fn fit_logistic(x: Matrix, y: [u64], classes: u64, alpha: f64) -> Lines fai
                 at += i + 1
             }
             for o in 0..outputs {
-                let miss = q[o] - (if y[r] == o { 1.0 } else { 0.0 })
+                let miss = weights[y[r]] * (q[o] - (if y[r] == o { 1.0 } else { 0.0 }))
                 let part = slope.slice_mut(o * wide, (o + 1) * wide)
                 for i in 0..wide { part[i] += miss * row[i] }
                 if o + 1 == outputs { continue }
-                for s in 0..o + 1 { add_times(q[o] * ((if s == o { 1.0 } else { 0.0 }) - q[s]), products, mut sums.slice_mut((o * outputs + s) * size, (o * outputs + s + 1) * size)) }
+                for s in 0..o + 1 { add_times(weights[y[r]] * q[o] * ((if s == o { 1.0 } else { 0.0 }) - q[s]), products, mut sums.slice_mut((o * outputs + s) * size, (o * outputs + s + 1) * size)) }
             }
         }
         let last = outputs - 1
@@ -161,7 +151,7 @@ priv fn fit_logistic(x: Matrix, y: [u64], classes: u64, alpha: f64) -> Lines fai
         let step: f64 = 1.0
         let is_better = for _ in 0..40u64 {
             let tried = [w[i] - step * slope[i] for i in 0..n]
-            let next_value = surprise(tried, wide_x, wide, y, alpha, mut tried_chances)
+            let next_value = surprise(tried, wide_x, wide, y, weights, alpha, mut tried_chances)
             if next_value < now {
                 now = next_value
                 w = move tried
@@ -172,9 +162,9 @@ priv fn fit_logistic(x: Matrix, y: [u64], classes: u64, alpha: f64) -> Lines fai
         } else { false }
         if !is_better { break }
     }
-    let weights: Vec<f64> = []
-    for o in 0..outputs { for i in 0..p { weights.push(w[o * wide + i]) } }
-    Lines { weights: Matrix { rows: outputs, cols: p, data: weights }, shifts: [w[o * wide + p] for o in 0..outputs] }
+    let lines: Vec<f64> = []
+    for o in 0..outputs { for i in 0..p { lines.push(w[o * wide + i]) } }
+    Lines { weights: Matrix { rows: outputs, cols: p, data: lines }, shifts: [w[o * wide + p] for o in 0..outputs] }
 }
 
 priv fn with_ones(x: Matrix) -> Vec<f64> {
@@ -193,7 +183,7 @@ priv fn with_ones(x: Matrix) -> Vec<f64> {
 
 /// What Newton's method makes smaller: the surprise at the true classes plus half of `alpha` times the squared
 /// weights. `w` holds the weights and the shift of each class in turn. The chances of all classes go into `chances`.
-priv fn surprise(w: [f64], wide_x: [f64], wide: u64, y: [u64], alpha: f64, mut chances: Vec<f64>) -> f64 {
+priv fn surprise(w: [f64], wide_x: [f64], wide: u64, y: [u64], weights: [f64], alpha: f64, mut chances: Vec<f64>) -> f64 {
     let outputs = w.len() / wide
     let total: f64 = 0.0
     for o in 0..outputs { for i in 0..wide - 1 { total += alpha * w[o * wide + i] * w[o * wide + i] / 2.0 } }
@@ -214,70 +204,54 @@ priv fn surprise(w: [f64], wide_x: [f64], wide: u64, y: [u64], alpha: f64, mut c
             all += z[o]
         }
         for o in 0..outputs { z[o] /= all }
-        total -= std.f64.ln(std.f64.max(z[y[r]], 1e-300))
+        total -= weights[y[r]] * std.f64.ln(std.f64.max(z[y[r]], 1e-300))
     }
     total
 }
 
 /// How sure two classes are at each row: the chance of the second class goes into `chances`.
-/// Gives the same number as `surprise` with two outputs.
-priv fn surprise_of_two(w: [f64], wide_x: [f64], y: [u64], alpha: f64, mut chances: Vec<f64>) -> f64 {
-    let wide = w.len()
+/// Gives the same number as `surprise` with two outputs, each row times its weight.
+priv fn surprise_of_two(w: [f64], x: Columns, y: [u64], weights: [f64], alpha: f64, mut chances: Vec<f64>) -> f64 {
     let total: f64 = 0.0
-    for i in 0..wide - 1 { total += alpha * w[i] * w[i] / 2.0 }
+    for i in 0..w.len() - 1 { total += alpha * w[i] * w[i] / 2.0 }
+    let said = times(x, w)
     for r in 0..y.len() {
-        let row = wide_x[r * wide..(r + 1) * wide]
-        let z = w[wide - 1]
-        for i in 0..wide - 1 { z += w[i] * row[i] }
+        let z = said[r]
         // One power gives the chances of both classes, and neither loses digits.
         let e = std.f64.exp(-std.f64.abs(z))
         let (large, small) = (1.0 / (1.0 + e), e / (1.0 + e))
         let is_up = z >= 0.0
         chances[r] = if is_up { large } else { small }
-        total -= std.f64.ln(std.f64.max(if (y[r] == 1) == is_up { large } else { small }, 1e-300))
+        total -= weights[y[r]] * std.f64.ln(std.f64.max(if (y[r] == 1) == is_up { large } else { small }, 1e-300))
     }
     total
 }
 
-/// `fit_logistic` for two classes, which share one output. Nothing is allocated per row.
-priv fn fit_two_classes(x: Matrix, y: [u64], alpha: f64) -> Lines fails { Error } {
-    let (p, wide) = (x.cols, x.cols + 1)
-    // Every row gets a 1 at its end, for the shift.
-    let wide_x = with_ones(x)
+/// `fit_logistic` for two classes, which share one output.
+priv fn fit_two_classes(x: Matrix, y: [u64], weights: [f64], alpha: f64) -> Lines fails { Error } {
+    let (p, wide, n) = (x.cols, x.cols + 1, x.rows)
+    let own = with_shift(columns_of(x))
     let w: Vec<f64> = Vec.filled(wide, 0.0)
-    let chances: Vec<f64> = Vec.filled(x.rows, 0.0)
+    let chances: Vec<f64> = Vec.filled(n, 0.0)
     let tried_chances = chances.clone()
-    let now = surprise_of_two(w, wide_x, y, alpha, mut chances)
+    let now = surprise_of_two(w, own, y, weights, alpha, mut chances)
     for _ in 0..100u64 {
-        let slope: Vec<f64> = Vec.filled(wide, 0.0)
+        let slope = against(own, [weights[y[r]] * (chances[r] - (if y[r] == 1 { 1.0 } else { 0.0 })) for r in 0..n])
         // Only the half below the diagonal, as the other one is its mirror and `solve` does not read it.
-        let bend: Vec<f64> = Vec.filled(wide * wide, 0.0)
-        for r in 0..x.rows {
-            let row = wide_x[r * wide..(r + 1) * wide]
-            let q = chances[r]
-            let miss = q - (if y[r] == 1 { 1.0 } else { 0.0 })
-            let weight = q * (1.0 - q)
-            for i in 0..wide {
-                slope[i] += miss * row[i]
-                let part = weight * row[i]
-                if part == 0.0 { continue }
-                let line = bend.slice_mut(i * wide, i * wide + i + 1)
-                for j in 0..i + 1 { line[j] += part * row[j] }
-            }
-        }
+        let bend = products_of(own, [weights[y[r]] * chances[r] * (1.0 - chances[r]) for r in 0..n])
         for i in 0..p {
             slope[i] += alpha * w[i]
             bend[i * wide + i] += alpha
         }
-        bend[p * wide + p] += 1e-9 * x.rows.to_f64()
+        bend[p * wide + p] += 1e-9 * n.to_f64()
         let steepest: f64 = 0.0
         for g in slope { steepest = std.f64.max(steepest, std.f64.abs(g)) }
-        if steepest < 1e-9 * x.rows.to_f64() { break }
+        if steepest < 1e-9 * n.to_f64() { break }
         solve(mut bend, mut slope)?
         let step: f64 = 1.0
         let is_better = for _ in 0..40u64 {
             let tried = [w[i] - step * slope[i] for i in 0..wide]
-            let next_value = surprise_of_two(tried, wide_x, y, alpha, mut tried_chances)
+            let next_value = surprise_of_two(tried, own, y, weights, alpha, mut tried_chances)
             if next_value < now {
                 now = next_value
                 w = move tried

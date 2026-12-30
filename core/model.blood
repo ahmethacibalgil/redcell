@@ -2,9 +2,16 @@
 namespace redcell
 
 /// How to learn.
-@derive(Copy) pub enum Learner {
+@derive(Copy, Show) pub enum Learner {
     /// A straight line for numbers. `alpha` holds the weights back.
     Line { alpha: f64 = 1.0 }
+    /// A line whose useless weights become exactly 0. `mix` is how much of `alpha` goes to the size of the weights;
+    /// the rest goes to their squares (elastic net).
+    Lasso { alpha: f64 = 1.0, mix: f64 = 1.0 }
+    /// A line that outliers more than `reach` typical misses away cannot pull far.
+    Huber { alpha: f64 = 0.0001, reach: f64 = 1.35 }
+    /// A line that `share` of the rows lie below: 0.5 follows the median. `alpha` holds the sizes of the weights back.
+    Quantile { share: f64 = 0.5, alpha: f64 = 0.0 }
     /// Chances for two or more classes. `alpha` holds the weights back.
     Logistic { alpha: f64 = 1.0 }
     /// The most common class, or the mean, of the `count` most similar rows.
@@ -14,6 +21,11 @@ namespace redcell
     Forest { trees: u64 = 100, depth: u64 = 0, leaf: u64 = 1, seed: u64 = 0 }
     /// Small trees, each grown on the mistakes of those before it. A lower `rate` needs more `rounds`.
     Boost { rounds: u64 = 100, rate: f64 = 0.1, depth: u64 = 3, leaf: u64 = 1 }
+    /// The same idea for many rows: numbers are put into up to `bins` bins first, and gaps are learned from as they
+    /// are. Each tree has up to `leaves` ends. `l1` and `l2` hold their values back, and `rows` and `columns` are the
+    /// shares that each tree sees. With `patience`, the share `hold` of the rows is kept apart, and learning stops
+    /// after so many rounds that did not help there.
+    Binned { rounds: u64 = 100, rate: f64 = 0.1, leaves: u64 = 31, depth: u64 = 0, leaf: u64 = 20, bins: u64 = 255, l1: f64 = 0.0, l2: f64 = 0.0, rows: f64 = 1.0, columns: f64 = 1.0, patience: u64 = 0, hold: f64 = 0.1, seed: u64 = 0 }
 }
 
 pub struct Training {
@@ -24,6 +36,8 @@ pub struct Training {
     pub features: Vec<str> = []
     pub scale: Scale = .Standard
     pub is_class: bool = false
+    /// Whether rare classes count as much as common ones. For `Logistic`, `Forest` and `Binned`.
+    pub is_balanced: bool = false
     /// Further preparation of single columns, such as `[("town", .Target {}), ("price", .Log)]`.
     pub steps: Vec<(str, Step)> = []
 }
@@ -33,6 +47,8 @@ pub struct Training {
     Near { count: u64, x: Matrix, y: Vec<f64> }
     Trees(Vec<Tree>)
     Boosted(Boosted)
+    /// Several models, whose answers count by their weights.
+    Blended { parts: Vec<Model>, weights: Vec<f64> }
 }
 
 /// A trained model together with the preparation it needs. Give it raw tables.
@@ -42,6 +58,10 @@ pub struct Training {
     priv classes: Vec<str>
     priv recipe: Recipe
     priv fitted: Fitted
+    /// What `calibrate` learned, per class.
+    @std.Json(omit_empty) priv curves: Vec<Curve> = []
+    /// How far off it was on rows it did not see, going up.
+    @std.Json(omit_empty) priv misses: Vec<f64> = []
 }
 
 /// The classes in the order of `raw`. `True` counts as `true` and `1.50` as `1.5`.
@@ -49,7 +69,7 @@ pub fn Model.classes(m: Model) -> Vec<str> { m.classes.clone() }
 pub fn Model.target(m: Model) -> str { m.target.clone() }
 
 /// What every learner needs before it starts.
-priv struct Start { classes: Vec<str>, recipe: Recipe, x: Matrix, goal: Goal }
+priv struct Start { classes: Vec<str>, recipe: Recipe, x: Matrix, goal: Goal, held: Option<(Matrix, Vec<f64>)> }
 
 priv fn started(t: Table, o: Training) -> Start fails { Error } {
     let known = t.drop_missing([o.target.clone()])?
@@ -70,11 +90,39 @@ priv fn started(t: Table, o: Training) -> Start fails { Error } {
         y = known.numbers(o.target)?
         for r in 0..y.len() { if !fits(y[r]) { fail .NonFinite { row: r } } }
     }
-    let goal = Goal { classes: classes.len(), y }
-    let recipe = learn_recipe(known, features, o.scale, o.steps, goal)?
-    let x = recipe.apply(known)?
-    hide_targets(known, recipe, o.steps, goal, mut x)?
-    Start { classes, recipe, x, goal }
+    // Rows that tell when to stop must not teach the recipe either.
+    let (part, late): (Table, Vec<u64>) = (known.clone(), [])
+    if o.learner is .Binned { patience, hold, seed, .. } { if patience > 0 {
+        if !(hold > 0.0 && hold < 1.0) { fail .BadOption { name: "hold" } }
+        let order = shuffled(known.rows, seed)
+        let n = std.num.max(std.f64.round(hold * known.rows.to_f64()).to_u64(), 1)
+        if n + 2 > known.rows { fail .BadOption { name: "hold" } }
+        late = order[0..n].to_vec()
+        part = known.take(order[n..])?
+        y = [y[r] for r in order]
+    } }
+    let goal = Goal { classes: classes.len(), y: y[late.len()..].to_vec(), weights: Vec.filled(classes.len(), 1.0) }
+    if o.is_balanced {
+        if !is_class { fail .WrongTask }
+        if !(o.learner is .Logistic { .. } || o.learner is .Forest { .. } || o.learner is .Binned { .. }) { fail .BadOption { name: "is_balanced" } }
+        goal.weights = even_weights(goal.y, classes.len())
+        goal.is_balanced = true
+    }
+    let recipe = learn_recipe(part, features, o.scale, o.steps, goal)?
+    if o.learner is .Binned { .. } { for rule in mut recipe.rules { if rule.fills.is_none() && ((rule.is_number && rule.source is .Cell) || rule.source is .Place) { rule.keeps_gaps = .Some(true) } } }
+    let x = recipe.apply(part)?
+    hide_targets(part, recipe, o.steps, goal, mut x)?
+    let held: Option<(Matrix, Vec<f64>)> = if late.is_empty() { .None } else { .Some((recipe.apply(known.take(late)?)?, y[0..late.len()].to_vec())) }
+    Start { classes, recipe, x, goal, held }
+}
+
+/// How often a row of each class counts, so that all classes count the same and the rows count once on average.
+priv fn even_weights(y: [f64], classes: u64) -> Vec<f64> {
+    let counts: Vec<f64> = Vec.filled(classes, 0.0)
+    for v in y { counts[v.to_u64()] += 1.0 }
+    let there: f64 = 0.0
+    for c in counts { if c > 0.0 { there += 1.0 } }
+    [if c > 0.0 { y.len().to_f64() / (there * c) } else { 0.0 } for c in counts]
 }
 
 /// How a forest with these options grows.
@@ -94,9 +142,21 @@ pub fn train(t: Table, o: Training) -> Model fails { Error } {
             if !s.classes.is_empty() { fail .WrongTask }
             .Lines(fit_ridge(s.x, s.goal.y, alpha)?)
         }
+        .Lasso { alpha, mix } => {
+            if !s.classes.is_empty() { fail .WrongTask }
+            .Lines(fit_lasso(s.x, s.goal.y, alpha, mix)?)
+        }
+        .Huber { alpha, reach } => {
+            if !s.classes.is_empty() { fail .WrongTask }
+            .Lines(fit_huber(s.x, s.goal.y, alpha, reach)?)
+        }
+        .Quantile { share, alpha } => {
+            if !s.classes.is_empty() { fail .WrongTask }
+            .Lines(fit_quantile(s.x, s.goal.y, share, alpha)?)
+        }
         .Logistic { alpha } => {
             if s.classes.is_empty() { fail .WrongTask }
-            .Lines(fit_logistic(s.x, [v.to_u64() for v in s.goal.y], s.classes.len(), alpha)?)
+            .Lines(fit_logistic(s.x, [v.to_u64() for v in s.goal.y], s.classes.len(), s.goal.weights, alpha)?)
         }
         .Neighbors { count } => {
             if count == 0 || count > s.x.rows { fail .BadOption { name: "count" } }
@@ -112,14 +172,36 @@ pub fn train(t: Table, o: Training) -> Model fails { Error } {
             if leaf == 0 { fail .BadOption { name: "leaf" } }
             .Boosted(fit_boosted(s.x, s.goal, rounds, rate, Growth { depth, leaf, features: s.x.cols, seed: 0 }))
         }
+        .Binned { .. } => .Boosted(fit_binned(s.x, s.goal, s.held, plan_of(o.learner)?) { mut parts, c => for part in mut parts { do_chore(mut part, c, s.classes.is_empty()) } })
         .Forest { trees, depth, leaf, seed } => .Trees(grow_forest(s.x, s.goal, trees, forest_growth(s, trees, depth, leaf, seed)?))
     }
     Model { target: o.target.clone(), classes: s.classes.clone(), recipe: s.recipe.clone(), fitted }
 }
 
-/// The same model as `train` gives, but a forest grows on all cores. The caller provides the threads,
+priv fn plan_of(l: Learner) -> Plan fails { Error } {
+    let .Binned { rounds, rate, leaves, depth, leaf, bins, l1, l2, rows, columns, patience, seed, .. } = l else { fail .WrongTask }
+    if rounds == 0 { fail .BadOption { name: "rounds" } }
+    if !(rate > 0.0 && rate <= 1.0) { fail .BadOption { name: "rate" } }
+    if leaves < 2 { fail .BadOption { name: "leaves" } }
+    if leaf == 0 { fail .BadOption { name: "leaf" } }
+    if bins < 2 || bins > 255 { fail .BadOption { name: "bins" } }
+    if !(l1 >= 0.0 && std.f64.is_finite(l1)) { fail .BadOption { name: "l1" } }
+    if !(l2 >= 0.0 && std.f64.is_finite(l2)) { fail .BadOption { name: "l2" } }
+    if !(rows > 0.0 && rows <= 1.0) { fail .BadOption { name: "rows" } }
+    if !(columns > 0.0 && columns <= 1.0) { fail .BadOption { name: "columns" } }
+    Plan { rounds, rate, depth, leaves, leaf, bins, l1, l2, rows, columns, patience, seed }
+}
+
+/// The same model as `train` gives, but `Forest` and `Binned` use all cores. The caller provides the threads,
 /// for example with `provide { std.tasks.PoolTasks }`.
 pub fn train_wide(t: Table, o: Training) -> Model needs { std.tasks.Tasks } fails { Error } {
+    if o.learner is .Binned { .. } {
+        let p = plan_of(o.learner)?
+        let s = started(t, o)?
+        let is_even = s.classes.is_empty()
+        let fitted = fit_binned(s.x, s.goal, s.held, p) { mut parts, c => std.tasks.par_for_chunks_mut(mut parts, 1) { _, mut few => do_chore(mut few[0], c, is_even) } }
+        return Model { target: o.target.clone(), classes: s.classes.clone(), recipe: s.recipe.clone(), fitted: .Boosted(move fitted) }
+    }
     let .Forest { trees, depth, leaf, seed } = o.learner else { return train(t, o)? }
     let s = started(t, o)?
     let g = forest_growth(s, trees, depth, leaf, seed)?
@@ -143,8 +225,8 @@ priv fn class_numbers(t: Table, name: str, classes: [str]) -> Vec<u64> fails { E
 
 /// One row of chances per row of the table, in the order of `classes`. Or one amount per row.
 pub fn Model.raw(m: Model, t: Table) -> Matrix fails { Error } {
-    let x = m.recipe.apply(t)?
     let width = std.num.max(m.classes.len(), 1)
+    let x = if m.fitted is .Blended { .. } { Matrix { rows: t.rows, cols: 0, data: [] } } else { m.recipe.apply(t)? }
     let data: Vec<f64> = []
     match m.fitted {
         .Trees(trees) => {
@@ -160,6 +242,10 @@ pub fn Model.raw(m: Model, t: Table) -> Matrix fails { Error } {
             if m.classes.is_empty() { data = move said } else { for r in 0..x.rows { for v in chances_of(said[r * outputs..(r + 1) * outputs]) { data.push(v) } } }
         }
         .Lines(l) => for r in 0..x.rows { if m.classes.is_empty() { data.push(lines_at(l, x.row(r), 0)) } else { for v in line_chances(l, x.row(r)) { data.push(v) } } }
+        .Blended { parts, weights } => {
+            data = Vec.filled(x.rows * width, 0.0)
+            for i in 0..parts.len() { add_times(weights[i], parts[i].raw(t)?.data, mut data) }
+        }
         .Near { count, x: known, y } => {
             let tree = nearby_of(known)
             let best: Vec<(f64, u64)> = []
@@ -171,6 +257,7 @@ pub fn Model.raw(m: Model, t: Table) -> Matrix fails { Error } {
         }
     }
     for i in 0..data.len() { if !std.f64.is_finite(data[i]) { fail .NonFinite { row: i / width } } }
+    if !m.curves.is_empty() { for r in 0..x.rows { bend_chances(m.curves, mut data.slice_mut(r * width, (r + 1) * width)) } }
     Matrix { rows: x.rows, cols: width, data }
 }
 
@@ -208,7 +295,7 @@ priv fn place_of(names: [str], name: str) -> u64 fails { Error } {
     fail .NoClass { name: name.clone() }
 }
 
-/// How much each feature column pushed each row toward this class, row by row. Empty for `Neighbors`.
+/// How much each feature column pushed each row toward this class, row by row. Empty for `Neighbors` and joined models.
 ///
 /// For lines and `Boost` it is in log-odds. For `Tree` and `Forest` it is how the chance changes
 /// at each question on the row's path, added up per column. Both add up to the answer exactly,
@@ -232,7 +319,7 @@ priv fn pushes(m: Model, t: Table, k: u64) -> Vec<f64> fails { Error } {
     // Two classes share one output, which speaks for the second.
     let (line, sign): (u64, f64) = if m.classes.len() > 2 { (k, 1.0) } else { (0, if m.classes.is_empty() || k == 1 { 1.0 } else { -1.0 }) }
     match m.fitted {
-        .Near { .. } => return []
+        .Near { .. } | .Blended { .. } => return []
         .Lines(l) => for r in 0..x.rows { for i in 0..x.cols { out[r * width + from[i]] += sign * l.weights.at(line, i) * x.at(r, i) } }
         .Trees(trees) => for r in 0..x.rows {
             for tree in trees { add_steps(tree, x.row(r), k, 1.0 / trees.len().to_f64(), from, r * width, mut out) }
@@ -257,7 +344,8 @@ priv fn add_steps(t: Tree, x: [f64], k: u64, part: f64, from: [u64], start: u64,
 const FORMAT: u64 = 2
 
 priv fn format_of(m: Model) -> u64 {
-    for r in m.recipe.rules { if !(r.source is .Cell) || r.fills.is_some() || !r.moves.is_empty() { return 2 } }
+    if !m.curves.is_empty() || !m.misses.is_empty() || m.fitted is .Blended { .. } { return 2 }
+    for r in m.recipe.rules { if !(r.source is .Cell) || r.fills.is_some() || !r.moves.is_empty() || r.keeps_gaps.is_some() { return 2 } }
     1
 }
 
@@ -311,7 +399,9 @@ priv fn is_sound(m: Model) -> bool {
     if !are_unique(m.classes) || !are_unique(["${r.name}\n${r.label}" for r in m.recipe.rules]) { return false }
     // A name that `plain` would change could never be found again.
     for c in m.classes { if plain(.Text(c.clone())) != c { return false } }
-    for r in m.recipe.rules { if !is_sound_rule(r) { return false } }
+    let is_boosted = m.fitted is .Boosted(_)
+    for r in m.recipe.rules { if !is_sound_rule(r) || (r.keeps_gaps.is_some() && !is_boosted) { return false } }
+    if !are_sound_curves(m) || !are_finite(m.misses) || !are_rising(m.misses) { return false }
     let width = m.recipe.width()
     let answers = std.num.max(m.classes.len(), 1)
     match m.fitted {
@@ -322,6 +412,11 @@ priv fn is_sound(m: Model) -> bool {
         .Near { count, x, y } => {
             if !is_whole(x) || x.cols != width || y.len() != x.rows || count == 0 || count > x.rows || !are_finite(y) { return false }
             if !m.classes.is_empty() { for v in y { if v < 0.0 || v.to_u64() >= m.classes.len() || v != std.f64.floor(v) { return false } } }
+            true
+        }
+        .Blended { parts, weights } => {
+            if parts.is_empty() || parts.len() != weights.len() || !are_finite(weights) { return false }
+            for p in parts { if p.fitted is .Blended { .. } || p.classes != m.classes || p.target != m.target || !is_sound(p) { return false } }
             true
         }
         .Trees(trees) => !trees.is_empty() && are_sound(trees, width, answers, !m.classes.is_empty())

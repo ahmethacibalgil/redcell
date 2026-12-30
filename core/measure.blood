@@ -122,22 +122,5 @@ pub fn Model.score(m: Model, t: Table) -> f64 fails { Error } {
 /// Trains `folds` times, each time testing on a different part of the rows. Gives one score per part.
 /// Every part gets about the same share of each class.
 pub fn cross_check(t: Table, o: Training, folds: u64, seed: u64) -> Vec<f64> fails { Error } {
-    // Rows without an answer could otherwise fill a whole part.
-    let known = t.drop_missing([o.target.clone()])?
-    if known.rows < t.rows { return cross_check(known, o, folds, seed)? }
-    if folds < 2 || folds > t.rows { fail .BadOption { name: "folds" } }
-    let d = t.data(o.target)?
-    let is_class = o.is_class || !(d is .Numbers(_))
-    let groups: Vec<Vec<u64>> = if is_class { grouped(t, [column_at(t, o.target)?]) } else { [[i for i in 0..t.rows]] }
-    let order: Vec<u64> = []
-    let state = seed
-    for g in groups { for i in shuffled(g.len(), next(mut state)) { order.push(g[i]) } }
-    let out: Vec<f64> = []
-    for f in 0..folds {
-        let learn: Vec<u64> = []
-        let test_rows: Vec<u64> = []
-        for i in 0..order.len() { if i % folds == f { test_rows.push(order[i]) } else { learn.push(order[i]) } }
-        out.push(train(t.take(learn)?, o)?.score(t.take(test_rows)?)?)
-    }
-    out
+    cross_check_by(t, o, Folds { count: folds, seed })?
 }

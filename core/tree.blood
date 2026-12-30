@@ -10,7 +10,12 @@ namespace redcell
     right: u64
     /// The share of each class among the training rows here, or their mean.
     value: Vec<f64>
+    /// Whether a missing number goes to the left. Otherwise it goes to the right.
+    @std.Json(omit_empty) gaps_left: Option<bool> = .None
 }
+
+/// Whether a row with this number goes to the left.
+@inline priv fn Node.is_left(n: Node, x: f64) -> bool { x <= n.cut || (x != x && n.gaps_left.is_some()) }
 
 priv fn leaf(move value: Vec<f64>) -> Node { Node { feature: 0, cut: 0.0, left: 0, right: 0, value } }
 
@@ -26,7 +31,13 @@ priv fn leaf(move value: Vec<f64>) -> Node { Node { feature: 0, cut: 0.0, left: 
 }
 
 /// What to learn: classes from 0 up to `classes`, or plain numbers when `classes` is 0.
-priv struct Goal { classes: u64, y: Vec<f64> }
+priv struct Goal {
+    classes: u64
+    y: Vec<f64>
+    /// How often a row of each class counts, for learners that can weigh.
+    weights: Vec<f64> = []
+    is_balanced: bool = false
+}
 
 priv fn node_value(goal: Goal, rows: [u64]) -> Vec<f64> {
     if goal.classes == 0 { return [mean([goal.y[r] for r in rows])] }
@@ -318,7 +329,16 @@ priv fn tree_seeds(trees: u64, seed: u64) -> Vec<u64> {
 
 priv fn grow_drawn(x: Matrix, s: Sorted, goal: Goal, seed: u64, g: Growth) -> Tree {
     let state = seed
-    let rows = [below(mut state, x.rows) for _ in 0..x.rows]
+    let rows: Vec<u64> = []
+    if goal.is_balanced {
+        // First a class, then one of its rows, so that every tree sees all classes equally often.
+        let own: Vec<Vec<u64>> = [[] for _ in 0..goal.classes]
+        for r in 0..x.rows { own[goal.y[r].to_u64()].push(r) }
+        for _ in 0..x.rows {
+            let k = below(mut state, goal.classes)
+            if !own[k].is_empty() { rows.push(own[k][below(mut state, own[k].len())]) }
+        }
+    } else { for _ in 0..x.rows { rows.push(below(mut state, x.rows)) } }
     grow(x, s, goal, move rows, Growth { seed: next(mut state), ..g })
 }
 
@@ -327,7 +347,7 @@ priv fn path(t: Tree, x: [f64]) -> Vec<u64> {
     let at: u64 = 0
     let out: Vec<u64> = [0]
     while t.nodes[at].left != 0 {
-        at = if x[t.nodes[at].feature] <= t.nodes[at].cut { t.nodes[at].left } else { t.nodes[at].right }
+        at = if t.nodes[at].is_left(x[t.nodes[at].feature]) { t.nodes[at].left } else { t.nodes[at].right }
         out.push(at)
     }
     out
@@ -335,6 +355,6 @@ priv fn path(t: Tree, x: [f64]) -> Vec<u64> {
 
 priv fn leaf_at(t: Tree, x: [f64]) -> u64 {
     let at: u64 = 0
-    while t.nodes[at].left != 0 { at = if x[t.nodes[at].feature] <= t.nodes[at].cut { t.nodes[at].left } else { t.nodes[at].right } }
+    while t.nodes[at].left != 0 { at = if t.nodes[at].is_left(x[t.nodes[at].feature]) { t.nodes[at].left } else { t.nodes[at].right } }
     at
 }

@@ -2,7 +2,7 @@
 
 `redcell` is one package in `core/`. `examples/demo/main.blood` shows all of it in use, so start there.
 
-- Every operation returns a new `Table`. Only `Table.put` changes one.
+- Every operation returns a new `Table`. Only `Table.put` and `Table.join_here` change one.
 - Cells are `.Missing`, `.Number(f64)`, `.Text(str)` or `.Flag(bool)`. In a column of numbers, NaN means missing.
 - Column names are plain texts. A wrong one fails with `.NoColumn { name }`.
 - Give `train` and `predict` raw tables. The model scales them, fills gaps and splits categories itself.

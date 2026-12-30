@@ -44,6 +44,16 @@ pub fn Data.missing(d: Data) -> u64 {
     n
 }
 
+/// The same as `t.clone()`, but faster on texts.
+priv fn copied(t: Table) -> Table { Table { rows: t.rows, columns: [Column { name: c.name.clone(), data: copied_data(c.data) } for c in t.columns] } }
+
+priv fn copied_data(d: Data) -> Data {
+    let .Texts(v) = d else { return d.clone() }
+    let out: Vec<Option<str>> = Vec.with_capacity(v.len())
+    for cell in v { out.push(if cell is .Some(s) { .Some(s.clone()) } else { .None }) }
+    .Texts(out)
+}
+
 /// The cells at these places, in this order. `.None` gives a missing cell.
 priv fn pick(d: Data, places: [Option<u64>]) -> Data {
     match d {

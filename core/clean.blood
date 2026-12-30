@@ -19,7 +19,7 @@ pub fn Table.drop(t: Table, names: [str]) -> Table fails { Error } {
 
 pub fn Table.rename(t: Table, from: str, to: str) -> Table fails { Error } {
     let i = column_at(t, from)?
-    let out = t.clone()
+    let out = copied(t)
     out.columns[i].name = to.clone()
     check_names(out)?
     out
@@ -33,7 +33,7 @@ priv fn check_names(t: Table) fails { Error } {
 
 /// The table with one column's cells changed.
 priv fn swapped(t: Table, name: str, move data: Data) -> Table fails { Error } {
-    let out = t.clone()
+    let out = copied(t)
     out.put(name, data)?
     out
 }
@@ -168,7 +168,7 @@ pub fn Table.fill_near(t: Table, name: str, like: [str], count: u64) -> Table fa
         let found = [known[b.1] for b in best]
         cells.push(if d is .Numbers(v) { .Number(mean([v[k] for k in found])) } else { most_common([d.at(k) for k in found]) })
     }
-    let out = t.clone()
+    let out = copied(t)
     out.columns[column_at(t, name)?].data = match d {
         .Numbers(_) => .Numbers([if c is .Number(v) { v } else { std.f64.NAN } for c in cells])
         .Texts(_) => .Texts([if c is .Text(v) { .Some(v.clone()) } else { .None } for c in cells])
@@ -363,7 +363,7 @@ pub fn Table.date_parts(t: Table, name: str, misfit: Misfit) -> Table fails { Er
             weekdays.push(std.f64.NAN)
         }
     }
-    let out = t.clone()
+    let out = copied(t)
     add(mut out, "$name year", .Numbers(years))?
     add(mut out, "$name month", .Numbers(months))?
     add(mut out, "$name day", .Numbers(days))?

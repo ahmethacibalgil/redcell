@@ -20,6 +20,10 @@ pub fn main() -> u8 fails { redcell.Error, std.sys.IoError } {
         side.put("rate", .Numbers([i.to_f64() * 0.5 for i in 0..1000u64]))?
         let _ = t.join(side, ["c"], .Both)?
         start = lap("join", start)?
+        let own = t.clone()
+        start = std.perf.now_ns()
+        own.join_here(side, ["c"], .Both)?
+        start = lap("join in place", start)?
         let _ = t.pivot("c", "city", "b", .Mean)?
         start = lap("pivot", start)?
         let _ = t.melt(["city", "label"])?

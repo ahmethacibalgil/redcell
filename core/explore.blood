@@ -254,7 +254,7 @@ priv fn clusters_by(t: Table, o: Clustering, each: (mut [Herd], Matrix, Columns)
     if o.count == 0 || o.count > t.rows { fail .BadOption { name: "count" } }
     if o.tries == 0 { fail .BadOption { name: "tries" } }
     let recipe = Recipe.learn(t, if o.features.is_empty() { t.names() } else { o.features.clone() }, o.scale)?
-    let x = columns_of(recipe.apply(t)?)
+    let x = applied_columns(recipe, t)?
     if x.rows > MOST_NUMBERS / o.count { fail .TooLarge { most: MOST_NUMBERS } }
     let state = o.seed
     let best = Clusters { recipe, centres: Matrix { rows: 0, cols: x.cols, data: [] }, spread: std.f64.INFINITY, sizes: [] }
@@ -327,12 +327,11 @@ pub struct Axes {
 /// same whatever its unit.
 pub fn find_axes(t: Table, features: [str], count: u64, scale: Scale) -> Axes fails { Error } {
     let recipe = Recipe.learn(t, if features.is_empty() { t.names() } else { features.to_vec() }, scale)?
-    let x = recipe.apply(t)?
-    if count == 0 || count > x.cols { fail .BadOption { name: "count" } }
-    if x.cols > MOST_WEIGHTS { fail .TooWide { weights: x.cols } }
-    let own = columns_of(x)
+    let own = applied_columns(recipe, t)?
+    let p = own.cols
+    if count == 0 || count > p { fail .BadOption { name: "count" } }
+    if p > MOST_WEIGHTS { fail .TooWide { weights: p } }
     let shifts = centre(mut own)
-    let p = x.cols
     let table = products_of(own, [])
     for i in 0..p { for j in 0..i { table[j * p + i] = table[i * p + j] } }
     let all: f64 = 0.0

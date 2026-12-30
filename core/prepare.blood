@@ -80,7 +80,21 @@ priv fn learn_recipe(t: Table, columns: [str], scale: Scale, steps: [(str, Step)
     Recipe { rules }
 }
 
-priv fn finite_only(v: [f64]) -> Vec<f64> { [x for x in v if std.f64.is_finite(x)] }
+priv fn finite_only(v: [f64]) -> Vec<f64> { if is_all_finite(v) { v.to_vec() } else { [x for x in v if std.f64.is_finite(x)] } }
+
+priv fn is_all_finite(v: [f64]) -> bool {
+    // Any number times 0 is 0, but infinity and NaN give NaN, which stays in the sum.
+    let sum: simd<f64, 4> = std.simd.f64x4.splat(0.0)
+    let none = sum
+    let i: u64 = 0
+    while v.len() - i >= 4 {
+        sum = sum + std.simd.f64x4.load_slice(v, i) * none
+        i += 4
+    }
+    let rest: f64 = std.simd.f64x4.reduce_add(sum)
+    for x in v[i..] { rest += x * 0.0 }
+    rest == 0.0
+}
 
 /// How many numbers each row becomes.
 pub fn Recipe.width(r: Recipe) -> u64 {
@@ -130,6 +144,24 @@ priv fn origins(r: Recipe) -> Vec<u64> {
     let out: Vec<u64> = []
     for rule in r.rules { for _ in 0..rule_width(rule) { out.push(index.lookup(rule.name) ?? 0) } }
     out
+}
+
+/// `apply`, column by column. Whole columns of numbers go there directly.
+priv fn applied_columns(r: Recipe, t: Table) -> Columns fails { Error } {
+    let is_plain = t.rows <= MOST_NUMBERS / std.num.max(r.rules.len(), 1)
+    for rule in r.rules {
+        if !rule.is_number || !(rule.source is .Cell) || !rule.moves.is_empty() || rule.keeps_gaps.is_some() { is_plain = false }
+        if is_plain { if t.data(rule.name)? is .Numbers(v) { if !is_all_finite(v) { is_plain = false } } else { is_plain = false } }
+    }
+    if !is_plain { return columns_of(r.apply(t)?) }
+    let data: Vec<f64> = Vec.with_capacity(t.rows * r.rules.len())
+    for rule in r.rules {
+        let .Numbers(v) = t.data(rule.name)? else { continue }
+        for x in v { data.push((x - rule.shift) / rule.scale) }
+    }
+    // Only a number far outside of what the recipe has seen can get here. `apply` says where it is.
+    if !is_all_finite(data) { return columns_of(r.apply(t)?) }
+    Columns { rows: t.rows, cols: r.rules.len(), data }
 }
 
 /// A value that the training rows never had becomes zeros.

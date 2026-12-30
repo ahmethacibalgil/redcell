@@ -76,7 +76,7 @@ pub fn Table.rolling(t: Table, name: str, sum: Sum, o: Window) -> Table fails { 
             else { tallied_windows([v[r] for r in rows], o.size, least, sum) }
         for i in o.skip..std.num.max(rows.len(), o.skip) { out[rows[i]] = found[i - o.skip] }
     } }
-    let grown = t.clone()
+    let grown = copied(t)
     add(mut grown, "$name ${sum.name()} ${o.size}", .Numbers(out))?
     grown
 }
@@ -176,7 +176,7 @@ pub fn Table.running(t: Table, name: str, sum: Sum, by: [str]) -> Table fails { 
             out[r] = if so_far.n == 0.0 { std.f64.NAN } else { so_far.value(sum) }
         }
     }
-    let grown = t.clone()
+    let grown = copied(t)
     add(mut grown, "$name running ${sum.name()}", .Numbers(out))?
     grown
 }
@@ -198,7 +198,7 @@ pub fn Table.smooth(t: Table, name: str, alpha: f64, by: [str]) -> Table fails {
             out[r] = middle
         }
     }
-    let grown = t.clone()
+    let grown = copied(t)
     add(mut grown, "$name smooth", .Numbers(out))?
     grown
 }
@@ -216,14 +216,14 @@ priv fn neighbours(t: Table, steps: u64, by: [str], is_ahead: bool) -> Vec<Optio
 
 /// Adds the cell from `steps` rows before, in a column such as `price lag 1`.
 pub fn Table.lag(t: Table, name: str, steps: u64, by: [str]) -> Table fails { Error } {
-    let grown = t.clone()
+    let grown = copied(t)
     add(mut grown, "$name lag $steps", pick(t.data(name)?, neighbours(t, steps, by, false)?))?
     grown
 }
 
 /// Adds the cell from `steps` rows after. To predict it, not to predict from it.
 pub fn Table.lead(t: Table, name: str, steps: u64, by: [str]) -> Table fails { Error } {
-    let grown = t.clone()
+    let grown = copied(t)
     add(mut grown, "$name lead $steps", pick(t.data(name)?, neighbours(t, steps, by, true)?))?
     grown
 }
@@ -232,7 +232,7 @@ pub fn Table.lead(t: Table, name: str, steps: u64, by: [str]) -> Table fails { E
 pub fn Table.change(t: Table, name: str, steps: u64, by: [str]) -> Table fails { Error } {
     let v = needed_numbers(t.data(name)?, name)?
     let from = neighbours(t, steps, by, false)?
-    let grown = t.clone()
+    let grown = copied(t)
     add(mut grown, "$name change $steps", .Numbers([if from[r] is .Some(q) { v[r] - v[q] } else { std.f64.NAN } for r in 0..t.rows]))?
     grown
 }
@@ -246,7 +246,7 @@ pub fn Table.growth(t: Table, name: str, steps: u64, by: [str]) -> Table fails {
         let before = if from[r] is .Some(q) { v[q] } else { std.f64.NAN }
         out.push(if before == 0.0 { std.f64.NAN } else { v[r] / before - 1.0 })
     }
-    let grown = t.clone()
+    let grown = copied(t)
     add(mut grown, "$name growth $steps", .Numbers(out))?
     grown
 }
@@ -260,7 +260,7 @@ pub fn Table.rank(t: Table, name: str, by: [str]) -> Table fails { Error } {
         let places = ranks([v[r] for r in rows])
         for i in 0..rows.len() { out[rows[i]] = places[i] }
     }
-    let grown = t.clone()
+    let grown = copied(t)
     add(mut grown, "$name rank", .Numbers(out))?
     grown
 }
@@ -274,7 +274,7 @@ pub fn Table.group_value(t: Table, name: str, sum: Sum, by: [str]) -> Table fail
     let found: Vec<f64> = []
     if sums_at_once(d, g.of_row, g.first.len(), sum) is .Some(all) { found = all }
     else { for rows in lists_of(g) { found.push(summed(d, ids, rows, sum, name)?) } }
-    let grown = t.clone()
+    let grown = copied(t)
     add(mut grown, "$name ${sum.name()} by ${by[0]}", .Numbers([found[k] for k in g.of_row]))?
     grown
 }

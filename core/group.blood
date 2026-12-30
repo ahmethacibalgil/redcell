@@ -211,16 +211,14 @@ pub fn Table.melt(t: Table, keep: [str]) -> Table fails { Error } {
 /// Puts rows side by side where the `on` columns are equal. A missing value equals nothing, not even another one.
 /// A column that both tables have gets ` 2` added to its name for the second table.
 pub fn Table.join(t: Table, other: Table, on: [str], join: Join) -> Table fails { Error } {
-    if on.len() == 0 { fail .BadOption { name: "on" } }
-    let (mine, theirs) = (columns_at(t, on)?, columns_at(other, on)?)
-    for i in 0..on.len() {
-        let kind = t.columns[mine[i]].data.kind()
-        let is_same = kind == other.columns[theirs[i]].data.kind()
-        // Without a value the kind of a column says nothing.
-        if !is_same && t.columns[mine[i]].data.missing() < t.rows && other.columns[theirs[i]].data.missing() < other.rows { fail .WrongKind { name: on[i].clone(), needed: kind } }
+    if quick_columns(t, other, on, join)? is .Some(more) {
+        let out = copied(t)
+        for c in move more { out.columns.push(move c) }
+        return out
     }
+    let (mine, theirs) = join_keys(t, other, on)?
     let (left, right, is_even) = matched(t, other, mine, theirs, join)?
-    let out = if is_even { t.clone() } else { picked(t, left) }
+    let out = if is_even { copied(t) } else { picked(t, left) }
     // A key column without any value is made again from both tables.
     if is_even { for m in mine { if t.columns[m].data.missing() == t.rows { left = [.Some(r) for r in 0..t.rows] } } }
     for i in 0..other.columns.len() {
@@ -239,14 +237,51 @@ pub fn Table.join(t: Table, other: Table, on: [str], join: Join) -> Table fails 
     out
 }
 
+/// `join`, but `t` itself becomes the result. That saves the copy, which is most of the work when every row of `t`
+/// finds one partner at most.
+pub fn Table.join_here(mut t: Table, other: Table, on: [str], join: Join) fails { Error } {
+    if quick_columns(t, other, on, join)? is .Some(more) {
+        for c in move more { t.columns.push(move c) }
+        return
+    }
+    t = t.join(other, on, join)?
+}
+
+/// The places of the key columns in both tables.
+priv fn join_keys(t: Table, other: Table, on: [str]) -> (Vec<u64>, Vec<u64>) fails { Error } {
+    if on.len() == 0 { fail .BadOption { name: "on" } }
+    let (mine, theirs) = (columns_at(t, on)?, columns_at(other, on)?)
+    for i in 0..on.len() {
+        let kind = t.columns[mine[i]].data.kind()
+        let is_same = kind == other.columns[theirs[i]].data.kind()
+        // Without a value the kind of a column says nothing.
+        if !is_same && t.columns[mine[i]].data.missing() < t.rows && other.columns[theirs[i]].data.missing() < other.rows { fail .WrongKind { name: on[i].clone(), needed: kind } }
+    }
+    (mine, theirs)
+}
+
+/// The columns that `other` adds, if every row of `t` stays once and in its place, and that is easy to see.
+priv fn quick_columns(t: Table, other: Table, on: [str], join: Join) -> Option<Vec<Column>> fails { Error } {
+    let (mine, theirs) = join_keys(t, other, on)?
+    if join == .All || on.len() != 1 || t.rows + other.rows > MOST_NUMBERS / (t.columns.len() + other.columns.len()) { return .None }
+    let .Numbers(a) = t.columns[mine[0]].data else { return .None }
+    let .Numbers(b) = other.columns[theirs[0]].data else { return .None }
+    if t.columns[mine[0]].data.missing() == t.rows { return .None }
+    let .Some(places) = looked_up(a, b, join == .Both) else { return .None }
+    let names = t.names()
+    let out: Vec<Column> = []
+    for i in 0..other.columns.len() {
+        if i == theirs[0] { continue }
+        let name = free_name(names, other.columns[i].name)
+        names.push(name.clone())
+        out.push(Column { name, data: picked_once(other.columns[i].data, places) })
+    }
+    .Some(out)
+}
+
 /// The rows of both tables that belong together, and whether each row of `t` is there once, in its old place. `left`
 /// is empty then.
 priv fn matched(t: Table, other: Table, mine: [u64], theirs: [u64], join: Join) -> (Vec<Option<u64>>, Vec<Option<u64>>, bool) fails { Error } {
-    if join != .All && mine.len() == 1 && t.rows + other.rows <= MOST_NUMBERS / (t.columns.len() + other.columns.len()) {
-        if t.columns[mine[0]].data is .Numbers(a) { if other.columns[theirs[0]].data is .Numbers(b) {
-            if looked_up(a, b, join == .Both) is .Some(right) { return ([], right, true) }
-        } }
-    }
     // The rows of both tables are grouped together: first mine, then theirs.
     let quick: Option<Groups> = .None
     if mine.len() == 1 && t.columns[mine[0]].data is .Numbers(a) { if other.columns[theirs[0]].data is .Numbers(b) {
@@ -313,28 +348,39 @@ priv fn matched(t: Table, other: Table, mine: [u64], theirs: [u64], join: Join) 
     (left, right, is_even)
 }
 
-/// For each number of `a` the place in `b` that has it, if the numbers of `b` are whole, all different and close
+/// The cells at these places, counted from 1. 0 gives a missing cell.
+priv fn picked_once(d: Data, places: [u32]) -> Data {
+    match d {
+        .Numbers(v) => {
+            let out: Vec<f64> = Vec.with_capacity(places.len())
+            for p in places { out.push(if p == 0 { std.f64.NAN } else { v[p.to_u64() - 1] }) }
+            .Numbers(out)
+        }
+        _ => pick(d, [if p == 0 { .None } else { .Some(p.to_u64() - 1) } for p in places])
+    }
+}
+
+/// For each number of `a` the place in `b` that has it, counted from 1, or 0. Only if the numbers of `b` are whole, all different and close
 /// together. `.None` if not, or if one is not there and `is_strict`.
-priv fn looked_up(a: [f64], b: [f64], is_strict: bool) -> Option<Vec<Option<u64>>> {
+priv fn looked_up(a: [f64], b: [f64], is_strict: bool) -> Option<Vec<u32>> {
     let (low, high) = (std.f64.INFINITY, -std.f64.INFINITY)
     for x in b {
         if x < low { low = x }
         if x > high { high = x }
     }
-    if !(high - low < std.num.min(4 * (a.len() + b.len()) + 1000, 1 << 24).to_f64()) || std.f64.abs(low) > 1e15 { return .None }
-    // One more than the row, as 0 stands for none.
-    let places: Vec<u64> = Vec.filled((high - low).to_u64() + 1, 0)
+    if b.len() > 1 << 24 || !(high - low < std.num.min(4 * (a.len() + b.len()) + 1000, 1 << 24).to_f64()) || std.f64.abs(low) > 1e15 { return .None }
+    let places: Vec<u32> = Vec.filled((high - low).to_u64() + 1, 0)
     for r in 0..b.len() {
         if b[r] != b[r] { continue }
         let at = (b[r] - low).to_u64()
         if places[at] > 0 || at.to_f64() != b[r] - low || b[r] != std.f64.floor(b[r]) { return .None }
-        places[at] = r + 1
+        places[at] = (r + 1).to_u32()
     }
-    let out: Vec<Option<u64>> = Vec.with_capacity(a.len())
+    let out: Vec<u32> = Vec.with_capacity(a.len())
     for x in a {
-        let found: u64 = if x >= low && x <= high && x == std.f64.floor(x) { places[(x - low).to_u64()] } else { 0 }
+        let found: u32 = if x >= low && x <= high && x == std.f64.floor(x) { places[(x - low).to_u64()] } else { 0 }
         if found == 0 && is_strict { return .None }
-        out.push(if found > 0 { .Some(found - 1) } else { .None })
+        out.push(found)
     }
     .Some(out)
 }
@@ -377,7 +423,7 @@ pub fn Table.ranges(t: Table, name: str, edges: [f64], into: str) -> Table fails
         }
         out.push(move label)
     }
-    let grown = t.clone()
+    let grown = copied(t)
     add(mut grown, into, .Texts(out))?
     grown
 }

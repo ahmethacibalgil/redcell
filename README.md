@@ -92,7 +92,7 @@ let report = model.exam(unseen, "yes", "Which flats does this model get wrong?")
 |---|---|
 | `read_csv(path, CsvReader {})`, `parse_csv(bytes, ...)` | A `Table` |
 | `t.info()`, `t.describe()`, `t.warnings()`, `t.profile(title)` | What is in the table and what looks wrong |
-| `t.filter`, `t.fill`, `t.sort`, `t.group`, `t.join`, `t.pivot`, `t.split` | A new `Table`; only `t.put` changes one |
+| `t.filter`, `t.fill`, `t.sort`, `t.group`, `t.join`, `t.pivot`, `t.split` | A new `Table`; only `t.put` and `t.join_here` change one |
 | `t.rolling`, `t.lag`, `t.smooth`, `t.rank`, `t.group_value`, `t.dates` | The table with one or more new columns |
 | `welch`, `mann_whitney`, `chi_square`, `anova`, `difference_range` | Whether groups differ, and by how much |
 | `t.histogram`, `t.scatter`, `t.lines`, `t.bars`, `t.boxes`, `t.heat` | A `Chart`, with `chart.svg()` |
@@ -206,7 +206,7 @@ An HTML report takes 45 µs for 100 tested rows, 0.4 ms for 1000 and 1.8 ms for 
 - A matrix, a join or a pivot holds at most 250 million numbers. Anything larger is refused with `TooLarge` before memory is taken.
 - It cannot open Python's pickle or joblib files.
 - A saved `Neighbors` model holds all training rows. With many columns it compares each row with nearly all of them.
-- A call that adds a column copies the table, texts too. On millions of rows select the columns you need first.
+- A call that adds a column copies the table, texts too. On millions of rows select the columns you need first, or use `join_here`.
 - `credit` compares each answer with every row of `among`. 50 to 200 of those are plenty.
 - What pushed the model is exact for the model, but it does not tell you what causes what.
 

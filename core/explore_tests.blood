@@ -32,6 +32,9 @@ test "a join on whole numbers is the same as one on their texts" {
         for way in ways {
             let one = a.select(["n", "row"])?.join(b.select(["n", "value"])?, ["n"], way)?
             let two = a.select(["s", "row"])?.join(b.select(["s", "value"])?, ["s"], way)?
+            let here = a.select(["n", "row"])?
+            here.join_here(b.select(["n", "value"])?, ["n"], way)?
+            assert here.csv() == one.csv()
             assert one.rows == two.rows
             for r in 0..one.rows { for name in ["row", "value"] { assert one.cell(name, r)?.text() == two.cell(name, r)?.text() } }
         }

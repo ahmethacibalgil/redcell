@@ -99,7 +99,7 @@ priv fn moments(t: Table, name: str, misfit: Misfit) -> Vec<Option<Moment>> fail
 /// Adds a column for each part, such as `sold month`. Zones after a time are ignored.
 pub fn Table.dates(t: Table, name: str, parts: [DatePart], misfit: Misfit) -> Table fails { Error } {
     let v = moments(t, name, misfit)?
-    let out = t.clone()
+    let out = copied(t)
     for p in parts { add(mut out, "$name ${p.name()}", .Numbers([if m is .Some(x) { x.part(p) } else { std.f64.NAN } for m in v]))? }
     out
 }
@@ -113,7 +113,7 @@ pub fn Table.days_between(t: Table, from: str, to: str, into: str, misfit: Misfi
         if a[r] is .Some(x) { if b[r] is .Some(y) { gap = y.days() - x.days() } }
         out.push(gap)
     }
-    let grown = t.clone()
+    let grown = copied(t)
     add(mut grown, into, .Numbers(out))?
     grown
 }
@@ -123,7 +123,7 @@ pub fn Table.days_between(t: Table, from: str, to: str, into: str, misfit: Misfi
 pub fn Table.circle(t: Table, name: str, period: f64) -> Table fails { Error } {
     if !(period > 0.0 && std.f64.is_finite(period)) { fail .BadOption { name: "period" } }
     let v = needed_numbers(t.data(name)?, name)?
-    let grown = t.clone()
+    let grown = copied(t)
     add(mut grown, "$name sin", .Numbers([std.f64.sin(2.0 * std.f64.PI * (x / period)) for x in v]))?
     add(mut grown, "$name cos", .Numbers([std.f64.cos(2.0 * std.f64.PI * (x / period)) for x in v]))?
     grown

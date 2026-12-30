@@ -136,12 +136,6 @@ Different on purpose:
 
 Results are compared with pandas 3.1.2 and scikit-learn 1.10.0 on small tables: summaries, correlations, fills, groups, joins, pivots, sorting, all models but the forest, and all scores. A forest depends on chance, so it only has to score as well as scikit-learn's. The scripts in `tools/` made the expected values. Other tests feed random text through CSV and damaged files to `open_model`, also under Blood's fuzzer. `core/adversarial_tests.blood` puts script and markup into every title, name and cell, and checks that no page gains a tag.
 
-```sh
-blood check && blood test redcell && blood lint
-blood test redcell --engine vm --fuzz 30s
-sh tools/install_test.sh    # installs it from Git into an empty project
-```
-
 ## Speed
 
 100,000 rows and 5 columns on one Apple laptop, the median of three runs, `--release` build against pandas and scikit-learn (forest on one core):
@@ -193,4 +187,15 @@ An HTML report takes 45 µs for 100 tested rows, 0.4 ms for 1000 and 1.8 ms for 
 - `Neighbors` compares each row with every training row, and its saved model holds those rows.
 - What pushed the model is exact for the model, but it does not tell you what causes what.
 
-MIT
+## Development
+
+```sh
+blood check && blood test redcell && blood lint
+blood test redcell --engine vm --fuzz 30s
+blood bench benchmarks      # the main steps at three sizes
+sh tools/install_test.sh    # installs it from Git into an empty project
+```
+
+## License
+
+MIT, see [LICENSE](LICENSE).

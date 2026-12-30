@@ -194,11 +194,11 @@ Results are compared with pandas 3.1.2 and scikit-learn 1.10.0 on small tables: 
 | rolling and smooth means | 1.3 | 2.4 | 14.8 | 26.4 |
 | rank, lag and mean by group | 6.1 | 14.9 | 70.2 | 229 |
 | tests of two groups | 8.3 | 20.6 | 95.0 | 276 |
-| tuning, 9 ways, 5 folds, 10,000 rows | 81.0 | 1,560 | | |
+| tuning, 9 ways, 5 folds, 10,000 rows, all cores | 81.0 | 1,560 | | |
 | answers of a forest | 205 | 693 | 2,670 | 7,621 |
 | logistic regression, 4 classes | 33.6 | 62.5 | 277 | 841 |
 
-Two lines need a word. At a million rows the copying `join` is slower than pandas, which lets both tables share their columns; `join_here` does the same without the copy. The quantile line and the tuning are not close because scikit-learn solves the first with a general solver and starts processes for the second.
+Three lines need a word. At a million rows the copying `join` is slower than pandas, which lets both tables share their columns; `join_here` does the same without the copy. The quantile line and the tuning are not close because scikit-learn solves the first with a general solver and starts processes for the second.
 
 It is one program with nothing to install. To measure again, with pandas and scikit-learn installed:
 

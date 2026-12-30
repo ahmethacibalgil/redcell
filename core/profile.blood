@@ -4,7 +4,7 @@ namespace redcell
 /// The first rows as an HTML table.
 pub fn Table.html(t: Table, rows: u64) -> str {
     let out = "<div class=\"scroll\"><table><tr>"
-    for c in t.columns { out.push("<th>${escape(c.name)}</th>") }
+    for c in t.columns { out.push("<th>${caption(c.name)}</th>") }
     out.push("</tr>")
     for r in 0..std.num.min(rows, t.rows) {
         out.push("<tr>")
@@ -83,7 +83,7 @@ pub fn Table.profile(t: Table, title: str) -> str fails { Error } {
     if found.is_empty() { body.push("<p>Nothing stands out.</p>") }
     else {
         body.push("<ul>")
-        for w in found { body.push("<li>${escape(w)}</li>") }
+        for w in found { body.push("<li>${escape(clipped(w, 300))}</li>") }
         body.push("</ul>")
     }
     body.push("<h2>First rows</h2>${t.html(8)}<h2>Columns</h2>${t.info()?.html(1000)}")

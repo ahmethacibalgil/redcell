@@ -38,3 +38,30 @@ namespace redcell
     /// An option is outside its range.
     BadOption { name: str }
 }
+
+/// One sentence for people, such as `there is no column "price"`. Names from the data are cut to 60 letters.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Empty => "there are no rows or numbers to work with"
+        .Shape { expected, actual } => "expected $expected values but got $actual"
+        .BadScore { row } => "the score in row $row is not a number from 0 to 1"
+        .NonFinite { row } => "row $row holds a number that is infinite, not a number or too large"
+        .OneClass => "every row has the same class, so there is nothing to tell apart"
+        .NoColumn { name } => "there is no column ${quoted(name)}"
+        .DuplicateColumn { name } => "the column ${quoted(name)} is named twice"
+        .NoClass { name } => "the model does not know the class ${quoted(name)}"
+        .WrongKind { name, needed } => "the column ${quoted(name)} does not hold the kind $needed"
+        .BadCell { name, row } => "row $row of the column ${quoted(name)} cannot be turned into that kind"
+        .Ragged { line, expected, actual } => "line $line has $actual fields, not $expected"
+        .BadCsv { line } => "the quotes are broken or a field is too long at or after line $line"
+        .NotUtf8 { line } => "line $line is not UTF-8 text"
+        .Singular => "some columns follow from others, so there is no single answer; a larger alpha helps"
+        .TooWide { weights } => "the model would need $weights weights, too many for this learner"
+        .WrongTask => "this does not fit the task: amounts and classes need different calls and learners"
+        .BadModel => "this is not a saved model, or it was changed"
+        .TooLarge { most } => "the input is over the limit of $most"
+        .BadOption { name } => "the option $name is outside its range"
+    }
+}
+
+priv fn quoted(name: str) -> str { "\"${clipped(name, 60)}\"" }

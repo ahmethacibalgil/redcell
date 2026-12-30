@@ -16,7 +16,7 @@ priv fn exam(title: str) -> Exam {
 test "text in the data cannot break out of the page" {
     let page = exam("</script><script>alert(1)</script>").html()?
     assert !page.contains("<script>alert(1)")
-    assert page.contains("&lt;/script>")
+    assert page.contains("&lt;/script&gt;")
 }
 
 test "the page holds the numbers and loads nothing" {
@@ -54,7 +54,7 @@ test "a report on amounts holds the numbers and stays closed" {
     let e = train(t, Training { target: "price", learner: .Line {} })?.amount_exam(t, "@DATA@ <b>")?
     assert e.truth == [10.0, 21.0, 29.0, 43.0]
     let page = e.html()?
-    assert !page.contains("</script>\"") && page.contains("<title>&#64;DATA&#64; &lt;b></title>")
+    assert !page.contains("</script>\"") && page.contains("<title>&#64;DATA&#64; &lt;b&gt;</title>")
     for gap in ["@LOOK@", "@PARTS@", "@TITLE@"] { assert !page.contains(gap) }
     assert !page.contains("https://") && !page.contains("src=")
     e.answers[1] = std.f64.NAN

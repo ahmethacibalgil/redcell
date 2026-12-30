@@ -1,0 +1,84 @@
+/// Tables and reports at the edges: nothing, one row, very much, and letters beyond ASCII.
+namespace redcell
+
+test "a report without cases is refused" {
+    let e = Exam { title: "x", positive: "a", negative: "b", truth: [], scores: [] }
+    assert (try e.html()).err() is .Some(.Empty)
+    let a = AmountExam { title: "x", target: "y", truth: [], answers: [] }
+    assert (try a.html()).err() is .Some(.Empty)
+}
+
+test "a report on one case" {
+    let a = AmountExam { title: "x", target: "y", truth: [5.0], answers: [5.0] }
+    assert a.html()?.contains("\"truth\":[5.0]")
+    // One case has one class, and nothing can be told apart.
+    let e = Exam { title: "x", positive: "a", negative: "b", truth: [true], scores: [0.5] }
+    assert (try e.html()).err() is .Some(.OneClass)
+}
+
+test "the same input gives the same page, byte for byte" {
+    let t = parse_csv(std.bytes.of_str("şehir,m2,fiyat,satıldı\nAlanya,50,100,evet\nOba,70,140,hayır\nAlanya,90,200,evet\nKaş,40,,hayır\nOba,65,150,evet\nKaş,55,120,hayır\n"), CsvReader {})?
+    for l in [Learner.Tree {}, Learner.Forest { trees: 5 }, Learner.Boost { rounds: 5 }, Learner.Logistic {}, Learner.Neighbors { count: 2 }] {
+        let one = train(t, Training { target: "satıldı", learner: l })?
+        let two = train(t, Training { target: "satıldı", learner: l })?
+        assert one.save() == two.save() && one.exam(t, "evet", "İlk")?.html()? == two.exam(t, "evet", "İlk")?.html()?
+    }
+    let m = train(t, Training { target: "fiyat", learner: .Tree {} })?
+    assert m.amount_exam(t, "x")?.html()? == m.amount_exam(t, "x")?.html()? && t.profile("x")? == t.profile("x")?
+}
+
+test "letters beyond ASCII come out as they went in" {
+    let text = "şehir,not\nİstanbul,ığüşöç ĞÜŞİÖÇ\n北京,👍🏽 e\u{301}\nالقاهرة,x\n"
+    let t = parse_csv(std.bytes.of_str(text), CsvReader {})?
+    assert t.csv().contains("👍🏽 e\u{301}") && t.filter { r => r.text("şehir")? == "İstanbul" }?.rows() == 1
+    for page in [t.html(9), t.profile("Özet")?, t.value_counts("şehir")?.bars("şehir", "count")?.svg()] { assert page.contains("İstanbul") && page.contains("北京") }
+}
+
+test "very long texts are cut in charts and tables and kept in the data" {
+    let long = ""
+    for _ in 0..20000u64 { long.push("uğ") }
+    let t = Table.new()
+    t.put(long, .Texts([.Some(long.clone()), .Some("b")]))?
+    t.put("n", .Numbers([1.0, 2.0]))?
+    assert t.html(9).len() < 200000 && t.show(9).len() < 200000 && t.csv().len() > 100000
+    assert t.boxes("n", long)?.svg().len() < 20000
+    assert (Error.NoColumn { name: long.clone() }).message().len() < 200
+    let e = Exam { title: long.clone(), positive: long.clone(), negative: "b", truth: [true, false], scores: [0.9, 0.1], features: [long.clone()], shown: [long.clone(), "b"] }
+    assert e.html()?.contains(long)
+}
+
+test "zero, negative and extreme amounts can be reported" {
+    for v in [[0.0f64, 0.0], [-5.0, -1.0], [-1e150, 1e150], [5e-324, 1e-300], [1e15, 1e15 + 1.0], [-0.0, 0.0]] {
+        let page = AmountExam { title: "x", target: "y", truth: v.to_vec(), answers: [v[1], v[0]] }.html()?
+        assert !page.contains(":NaN") && !page.contains(":null") && !page.contains(":inf")
+    }
+    // Too large to square, so no error can be worked out.
+    let e = AmountExam { title: "x", target: "y", truth: [1.7e308, -1.7e308], answers: [0.0, 0.0] }
+    assert (try e.html()).err() is .Some(.NonFinite { row: 0 })
+}
+
+test "empty tables do not trap" {
+    for t in [Table.new(), parse_csv(std.bytes.of_str("a,b\n"), CsvReader {})?] {
+        assert t.rows() == 0 && t.head(5).rows() == 0 && t.tail(5).rows() == 0 && t.html(5).contains("<table>") && t.warnings()? == ["There are no rows."]
+        let _ = t.show(5)
+        let _ = t.csv()
+        let _ = try t.info()
+        let _ = try t.describe()
+        let _ = try t.profile("x")
+        let _ = try t.drop_repeats([])
+        let _ = try t.correlations(.Straight)
+        let _ = try t.split(Split {})
+        assert (try train(t, Training { target: "a", learner: .Tree {} })).err() is .Some(_)
+    }
+}
+
+test "every error has a sentence of its own" {
+    let all: Vec<Error> = [
+        .Empty, .Shape { expected: 1, actual: 2 }, .BadScore { row: 3 }, .NonFinite { row: 3 }, .OneClass, .NoColumn { name: "a" }, .DuplicateColumn { name: "a" }, .NoClass { name: "a" },
+        .WrongKind { name: "a", needed: "numbers" }, .BadCell { name: "a", row: 3 }, .Ragged { line: 2, expected: 3, actual: 4 }, .BadCsv { line: 2 }, .NotUtf8 { line: 2 }, .Singular,
+        .TooWide { weights: 9 }, .WrongTask, .BadModel, .TooLarge { most: 9 }, .BadOption { name: "leaf" },
+    ]
+    let seen = Set.new<str>()
+    for e in all { assert e.message().len() > 10 && seen.insert(e.message()) }
+    assert (Error.NoColumn { name: "price" }).message() == "there is no column \"price\""
+}

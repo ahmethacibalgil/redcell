@@ -342,7 +342,7 @@ function why(i, legend) {
 "##
 
 priv fn filled(page: str, title: str, data: str) -> str {
-    let name = title.replace("&", "&amp;").replace("<", "&lt;").replace("@", "&#64;")
+    let name = escape(title).replace("@", "&#64;")
     // The data comes last, so that nothing in it is taken for a gap to fill.
     // `<` never leaves the data as itself, so no text in it can close the script.
     page.replace("@LOOK@", REPORT_LOOK).replace("@PARTS@", REPORT_PARTS).replace("@TITLE@", name).replace("@DATA@", data.replace("<", "\\u003c"))

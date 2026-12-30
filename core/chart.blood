@@ -20,9 +20,12 @@ priv fn escape(s: str) -> str {
     a.replace(">", "&gt;").replace("\"", "&quot;")
 }
 
+/// A text for a hover or a heading, cut so that a very long name cannot fill the page once per mark.
+priv fn caption(s: str) -> str { escape(clipped(s, 80)) }
+
 /// The chart as a file of its own.
 pub fn Chart.svg(c: Chart) -> str {
-    "<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"hs\" viewBox=\"0 0 ${trim(c.width)} ${trim(c.height)}\" role=\"img\" aria-label=\"${escape(c.title)}\"><style>${STYLE}</style><text class=\"head\" x=\"16\" y=\"26\">${escape(clipped(c.title, 78))}</text>${c.body}</svg>"
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"hs\" viewBox=\"0 0 ${trim(c.width)} ${trim(c.height)}\" role=\"img\" aria-label=\"${caption(c.title)}\"><style>${STYLE}</style><text class=\"head\" x=\"16\" y=\"26\">${escape(clipped(c.title, 78))}</text>${c.body}</svg>"
 }
 
 /// Two decimals are finer than any screen.
@@ -159,7 +162,7 @@ priv fn draw_legend(names: [str], has_rest: bool, has_gaps: bool, mut out: str) 
     let x: f64 = 200.0
     for i in 0..names.len() + (if has_rest { 1u64 } else { 0u64 }) {
         let name = if i < names.len() { clipped(names[i], 18) } else { "all others" }
-        out.push("<circle cx=\"${trim(x)}\" cy=\"42\" r=\"5\" fill=\"var(--c$i)\"/><text x=\"${trim(x + 10.0)}\" y=\"46\">${escape(name)}</text>")
+        out.push("<circle cx=\"${trim(x)}\" cy=\"42\" r=\"5\" fill=\"var(--c$i)\"/><text x=\"${trim(x + 10.0)}\" y=\"46\">${caption(name)}</text>")
         x += 34.0 + 7.0 * letters(name).to_f64()
     }
     if has_gaps { out.push("<circle cx=\"${trim(x)}\" cy=\"42\" r=\"5\" fill=\"var(--soft)\"/><text x=\"${trim(x + 10.0)}\" y=\"46\">missing</text>") }
@@ -198,7 +201,7 @@ pub fn Table.scatter(t: Table, across: str, up: str, by: str) -> Chart fails { E
             for k in 0..names.len() { if names[k] == own { color = "--c$k" } }
             who = if own.is_empty() { ", no $by" } else { ", $own" }
         }
-        out.push("<circle class=\"dot\" cx=\"${trim(spot(x, a[r]))}\" cy=\"${trim(spot(y, b[r]))}\" r=\"4\" fill=\"var($color)\" fill-opacity=\"$strength\"><title>row $r: ${escape(across)} ${short(.Number(a[r]))}, ${escape(up)} ${short(.Number(b[r]))}${escape(who)}</title></circle>")
+        out.push("<circle class=\"dot\" cx=\"${trim(spot(x, a[r]))}\" cy=\"${trim(spot(y, b[r]))}\" r=\"4\" fill=\"var($color)\" fill-opacity=\"$strength\"><title>row $r: ${caption(across)} ${short(.Number(a[r]))}, ${caption(up)} ${short(.Number(b[r]))}${caption(who)}</title></circle>")
     }
     draw_across(x, across, mut out)
     let note = if all_rows > MOST_DOTS { " (${MOST_DOTS} of $all_rows rows)" } else { "" }
@@ -236,7 +239,7 @@ pub fn Table.lines(t: Table, across: str, up: [str]) -> Chart fails { Error } {
             trace.push("$px $py")
             is_open = true
             // Beyond this many points a pointer could not pick one anyway.
-            if v.len() <= MOST_DOTS { dots.push("<circle cx=\"$px\" cy=\"$py\" r=\"7\" fill=\"var(--c$k)\" fill-opacity=\"0\"><title>${escape(across)} ${short(.Number(a[r]))}: ${escape(up[k])} ${short(.Number(v[r]))}</title></circle>") }
+            if v.len() <= MOST_DOTS { dots.push("<circle cx=\"$px\" cy=\"$py\" r=\"7\" fill=\"var(--c$k)\" fill-opacity=\"0\"><title>${caption(across)} ${short(.Number(a[r]))}: ${caption(up[k])} ${short(.Number(v[r]))}</title></circle>") }
         }
         out.push("<path d=\"$trace\" fill=\"none\" stroke=\"var(--c$k)\" stroke-width=\"2\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>")
         out.push(dots)
@@ -269,7 +272,7 @@ pub fn Table.bars(t: Table, names: str, sizes: str) -> Chart fails { Error } {
         let shown = if name.is_empty() { "(missing)" } else { clipped(name, 22) }
         let left = if v[r] < 0.0 { zero - length } else { zero }
         let color = if v[r] < 0.0 { "--c1" } else { "--c0" }
-        out.push("<text class=\"end\" x=\"168\" y=\"${trim(y + 13.0)}\">${escape(shown)}</text><rect x=\"${trim(left)}\" y=\"${trim(y)}\" width=\"${trim(std.f64.max(length, 1.0))}\" height=\"18\" rx=\"3\" fill=\"var($color)\"><title>${escape(name)}: ${short(.Number(v[r]))}</title></rect>")
+        out.push("<text class=\"end\" x=\"168\" y=\"${trim(y + 13.0)}\">${escape(shown)}</text><rect x=\"${trim(left)}\" y=\"${trim(y)}\" width=\"${trim(std.f64.max(length, 1.0))}\" height=\"18\" rx=\"3\" fill=\"var($color)\"><title>${caption(name)}: ${short(.Number(v[r]))}</title></rect>")
         if v[r] < 0.0 { out.push("<text class=\"end\" x=\"${trim(left - 6.0)}\" y=\"${trim(y + 13.0)}\">${label(v[r])}</text>") }
         else { out.push("<text x=\"${trim(zero + length + 6.0)}\" y=\"${trim(y + 13.0)}\">${label(v[r])}</text>") }
     }
@@ -302,9 +305,9 @@ pub fn Table.boxes(t: Table, sizes: str, by: str) -> Chart fails { Error } {
         let (least, most_inside) = (inside[0], inside[inside.len() - 1])
         let half = std.f64.min(slot * 0.3, 32.0)
         out.push("<line x1=\"${trim(middle)}\" x2=\"${trim(middle)}\" y1=\"${trim(spot(y, least))}\" y2=\"${trim(spot(y, most_inside))}\" stroke=\"var(--soft)\"/>")
-        out.push("<rect x=\"${trim(middle - half)}\" y=\"${trim(spot(y, high))}\" width=\"${trim(half * 2.0)}\" height=\"${trim(std.f64.max(spot(y, low) - spot(y, high), 1.0))}\" rx=\"3\" fill=\"var(--c0)\"><title>${escape(name)}: median ${short(.Number(mid))}, middle half ${short(.Number(low))} to ${short(.Number(high))}, ${g.len()} rows</title></rect>")
+        out.push("<rect x=\"${trim(middle - half)}\" y=\"${trim(spot(y, high))}\" width=\"${trim(half * 2.0)}\" height=\"${trim(std.f64.max(spot(y, low) - spot(y, high), 1.0))}\" rx=\"3\" fill=\"var(--c0)\"><title>${caption(name)}: median ${short(.Number(mid))}, middle half ${short(.Number(low))} to ${short(.Number(high))}, ${g.len()} rows</title></rect>")
         out.push("<line x1=\"${trim(middle - half)}\" x2=\"${trim(middle + half)}\" y1=\"${trim(spot(y, mid))}\" y2=\"${trim(spot(y, mid))}\" stroke=\"var(--paper)\" stroke-width=\"2\"/>")
-        for x in g { if x < least || x > most_inside { out.push("<circle class=\"dot\" cx=\"${trim(middle)}\" cy=\"${trim(spot(y, x))}\" r=\"4\" fill=\"var(--c0)\"><title>${escape(name)}: ${short(.Number(x))}</title></circle>") } }
+        for x in g { if x < least || x > most_inside { out.push("<circle class=\"dot\" cx=\"${trim(middle)}\" cy=\"${trim(spot(y, x))}\" r=\"4\" fill=\"var(--c0)\"><title>${caption(name)}: ${short(.Number(x))}</title></circle>") } }
     }
     out.push("<text class=\"mid\" x=\"${trim((LEFT + RIGHT) / 2.0)}\" y=\"${trim(BOTTOM + 38.0)}\">${escape(clipped(by, 60))}</text>")
     Chart { title: "$sizes by $by", body: out }
@@ -330,7 +333,7 @@ pub fn Table.heat(t: Table, link: Link) -> Chart fails { Error } {
             let is_low = if r is .Number(v) { v < 0.0 } else { false }
             let color = if is_low { "--c1" } else { "--c0" }
             let said = if r is .Number(v) { trim(v) } else { "none" }
-            out.push("<rect x=\"${trim(x + 1.0)}\" y=\"${trim(y + 1.0)}\" width=\"${trim(side - 2.0)}\" height=\"${trim(side - 2.0)}\" rx=\"2\" fill=\"color-mix(in oklab,var($color) ${trim(strength * 100.0)}%,var(--none))\"><title>${escape(down)} and ${escape(c.columns[j + 1].name)}: $said</title></rect>")
+            out.push("<rect x=\"${trim(x + 1.0)}\" y=\"${trim(y + 1.0)}\" width=\"${trim(side - 2.0)}\" height=\"${trim(side - 2.0)}\" rx=\"2\" fill=\"color-mix(in oklab,var($color) ${trim(strength * 100.0)}%,var(--none))\"><title>${caption(down)} and ${caption(c.columns[j + 1].name)}: $said</title></rect>")
             if side >= 36.0 && i != j {
                 // Black or white, whichever the strength of the fill leaves readable.
                 let ink = if strength > 0.55 { "#fff" } else { "var(--ink)" }

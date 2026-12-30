@@ -1,0 +1,134 @@
+/// What someone who wants to take over a report, or stop the program, would put into a file.
+namespace redcell
+
+/// Each of these runs code or breaks the page if it lands in it as it is.
+priv fn payloads() -> Vec<str> {
+    [
+        "<script>alert(1)</script>", "</script><script>alert(1)</script>", "</ScRiPt ><img src=x onerror=alert(1)>", "<img src=x onerror=alert(1)>",
+        "\"><svg onload=alert(1)>", "' onmouseover='alert(1)", "\" onmouseover=\"alert(1)", "</title><script>alert(1)</script>", "</style><script>alert(1)</script>",
+        "</svg><script>alert(1)</script>", "<style>*{display:none}</style>", "<!--", "-->", "]]>", "<![CDATA[", "javascript:alert(1)", "&lt;script&gt;alert(1)&lt;/script&gt;",
+        "@DATA@", "@TITLE@", "@PARTS@", "$${alert(1)}", "`;alert(1);`", "\\\";alert(1);//", "\u{2028}alert(1)", "\0<b>", "{{7*7}}",
+    ]
+}
+
+priv fn count(page: str, what: str) -> u64 {
+    let n: u64 = 0
+    for _ in page.split(what) { n += 1 }
+    n - 1
+}
+
+priv fn poisoned(p: str) -> Exam {
+    Exam {
+        title: p.clone(), positive: p.clone(), negative: "not $p", truth: [false, true], scores: [0.2, 0.9]
+        features: [p.clone()], shown: [p.clone(), p.clone()], effects: [-1.0, 1.0]
+    }
+}
+
+/// The data that the page carries, as its script reads it.
+priv fn carried(page: str) -> str fails { std.NotFound } {
+    let from = page.find("id=\"data\">")? + 10
+    let rest = page[from..page.len()]
+    rest[0..rest.find("</script>")?].clone()
+}
+
+test "no text gets out of the report on classes" {
+    let clean = poisoned("x").html()?
+    for p in payloads() {
+        let page = poisoned(p).html()?
+        // Not one tag more than with a harmless text, and the script reads the very text that went in.
+        assert count(page, "<") == count(clean, "<")
+        let sheet = std.json.decode<Sheet>(carried(page)?)?
+        assert sheet.title == p && sheet.positive == p && sheet.features == [p.clone()] && sheet.shown == [p.clone(), p.clone()]
+    }
+}
+
+priv fn poisoned_amounts(p: str) -> AmountExam {
+    AmountExam { title: p.clone(), target: p.clone(), truth: [1.0, 2.0], answers: [1.5, 2.0], features: [p.clone()], shown: [p.clone(), p.clone()], effects: [0.5, 0.0] }
+}
+
+test "no text gets out of the report on amounts" {
+    let clean = poisoned_amounts("x").html()?
+    for p in payloads() {
+        let page = poisoned_amounts(p).html()?
+        assert count(page, "<") == count(clean, "<")
+        let sheet = std.json.decode<AmountSheet>(carried(page)?)?
+        assert sheet.title == p && sheet.target == p && sheet.shown == [p.clone(), p.clone()]
+    }
+}
+
+/// Every drawing and page there is, with `p` as title, column name and cell.
+priv fn drawings(p: str) -> Vec<str> fails { Error } {
+    let t = Table.new()
+    t.put(p, .Texts([.Some(p.clone()), .Some("b"), .None, .Some(p.clone())]))?
+    let n = "n$p"
+    t.put(n, .Numbers([1.0, 2.0, 3.0, 5.0]))?
+    [
+        t.html(9), t.scatter(n, n, p)?.svg(), t.histogram(n)?.svg(), t.boxes(n, p)?.svg(), t.value_counts(p)?.bars(p, "count")?.svg(),
+        t.lines(n, [n.clone()])?.svg(), page(p, [t.histogram(n)?]), t.profile(p)?,
+    ]
+}
+
+test "no text gets out of charts, tables and the profile" {
+    let clean = drawings("x")?
+    for p in payloads() {
+        let drawn = drawings(p)?
+        // A tag or a quote more would mean that the text ended up as markup.
+        for i in 0..drawn.len() { assert count(drawn[i], "<") == count(clean[i], "<") && count(drawn[i], "\"") == count(clean[i], "\"") }
+    }
+}
+
+test "a stranger's file gives a table or a typed error" (seed: u64, mut tape: std.Tape) {
+    let parts = ["a", "1", ",", "\"", "\n", "\r", "\r\n", "\"\"", ";", " ", "=1+1", "-", "1e999", "nan", "ş", "\0", "\u{feff}", "NA", "<b>", "0x1"]
+    let text = ""
+    for _ in 0..tape.pick(40) { text.push(parts[tape.pick(parts.len())]) }
+    let bytes: Vec<u8> = [b for b in std.bytes.of_str(text)]
+    if tape.pick(3) == 0 && bytes.len() > 0 { bytes[tape.pick(bytes.len())] = tape.pick(256).to_u8() }
+    let is_fine = match try parse_csv(bytes, CsvReader { has_header: tape.pick(2) == 0 }) {
+        .Err(e) => e.message() != ""
+        .Ok(t) => {
+            let _ = t.show(5)
+            let _ = t.html(5)
+            let _ = try t.describe()
+            let _ = try t.profile("x")
+            let _ = try t.drop_repeats([])
+            for name in t.names() { let _ = try train(t, Training { target: name.clone(), learner: .Tree { depth: 3 } }) }
+            true
+        }
+    }
+    assert is_fine
+}
+
+test "paths that cannot be read end in an error" {
+    provide { std.sys.MemFs } {
+        for path in ["", "/", "missing.csv", "../../../../etc/none", "a\0b", "\u{202e}gpj.csv"] {
+            let said = try { let _ = read_csv(path, CsvReader {})?; "read" } catch { std.sys.IoError { .. } => "io", _ => ? }
+            assert said == "io"
+            let model = try { let _ = read_model(path)?; "read" } catch { std.sys.IoError { .. } => "io", _ => ? }
+            assert model == "io"
+        }
+    }
+}
+
+test "a model from a stranger cannot point outside itself" {
+    let good = train(parse_csv(std.bytes.of_str("a,y\n1,p\n2,q\n3,p\n4,q\n"), CsvReader {})?, Training { target: "y", learner: .Tree {} })?.save()
+    for (from, to) in [("\"left\":1", "\"left\":999999"), ("\"left\":1", "\"left\":18446744073709551615"), ("\"right\":2", "\"right\":0"), ("\"feature\":0", "\"feature\":7"), ("\"redcell\"", "\"redcall\"")] {
+        assert good.contains(from) && (try open_model(good.replace(from, to))).err() is .Some(.BadModel)
+    }
+    for text in ["", "{}", "[]", "null", "0", "\"\"", "{\"redcell\":1}", "[[[[[[[[[["] { assert (try open_model(text)).err() is .Some(.BadModel) }
+    let deep = ""
+    for _ in 0..200000u64 { deep.push("[") }
+    assert (try open_model(deep)).err() is .Some(.BadModel)
+}
+
+test "a long column name is not written once per mark" {
+    let long = ""
+    for _ in 0..50000u64 { long.push("x") }
+    let t = Table.new()
+    t.put(long, .Numbers([(i % 7).to_f64() for i in 0..3000u64]))?
+    t.put("other $long", .Numbers([(i % 5).to_f64() for i in 0..3000u64]))?
+    t.put("by", .Texts([.Some(if i % 2 == 0 { long.clone() } else { "b" }) for i in 0..3000u64]))?
+    let other = "other $long"
+    for text in [t.scatter(long, other, "by")?.svg(), t.lines(long, [other.clone()])?.svg(), t.boxes(long, "by")?.svg(), t.heat(.Straight)?.svg(), t.histogram(long)?.svg(), t.profile("x")?] {
+        assert text.len() < 2000000
+    }
+}

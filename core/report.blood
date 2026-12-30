@@ -17,6 +17,8 @@ pub struct Exam {
     pub shown: Vec<str> = []
     /// How much each feature pushed each score, up or down. Same layout as `values`. May be empty.
     pub effects: Vec<f64> = []
+    /// How exactly the page writes numbers.
+    pub digits: Digits = .Usual
 }
 
 @derive(std.Json) priv struct Sheet {
@@ -33,7 +35,11 @@ pub struct Exam {
     values: Vec<f64>
     shown: Vec<str>
     effects: Vec<f64>
+    digits: u64
 }
+
+/// 0 stands for all digits.
+priv fn digits_for_page(d: Digits) -> u64 { match d { .Usual => 4, .Count(n) => std.num.clamp(n, 1, 17), .All => 0 } }
 
 priv fn check_table(rows: u64, cols: u64, table: [f64]) fails { Error } {
     if table.len() != rows * cols { fail .Shape { expected: rows * cols, actual: table.len() } }
@@ -63,12 +69,16 @@ pub fn Exam.html(e: Exam) -> str fails { Error } {
         values: e.values.clone()
         shown: e.shown.clone()
         effects: e.effects.clone()
+        digits: digits_for_page(e.digits)
     }
     filled(PAGE, e.title, std.json.encode(sheet))
 }
 
 /// Questions the model about rows whose true class is known. `class` is the answer to look for.
-pub fn Model.exam(m: Model, t: Table, class: str, title: str) -> Exam fails { Error } {
+pub fn Model.exam(m: Model, t: Table, class: str, title: str) -> Exam fails { Error } { m.exam_with(t, class, title, .Usual)? }
+
+/// The same with as many digits as you like.
+pub fn Model.exam_with(m: Model, t: Table, class: str, title: str, digits: Digits) -> Exam fails { Error } {
     let known = t.drop_missing([m.target.clone()])?
     let truth_cells = known.data(m.target)?
     let features = features_of(m.recipe)
@@ -85,8 +95,9 @@ pub fn Model.exam(m: Model, t: Table, class: str, title: str) -> Exam fails { Er
         truth: [plain(truth_cells.at(r)) == wanted for r in 0..known.rows()]
         scores: m.chances(known, class)?
         features
-        shown: shown_cells(known, features)?
+        shown: shown_cells(known, features, digits)?
         effects: m.effects(known, class)?
+        digits
     }
 }
 
@@ -102,6 +113,8 @@ pub struct AmountExam {
     pub shown: Vec<str> = []
     /// How much each feature pushed each answer, up or down. Same layout. May be empty.
     pub effects: Vec<f64> = []
+    /// How exactly the page writes numbers.
+    pub digits: Digits = .Usual
 }
 
 @derive(std.Json) priv struct AmountSheet {
@@ -116,6 +129,7 @@ pub struct AmountExam {
     features: Vec<str>
     shown: Vec<str>
     effects: Vec<f64>
+    digits: u64
 }
 
 /// The report as one HTML page. It loads nothing from the network.
@@ -141,11 +155,15 @@ pub fn AmountExam.html(e: AmountExam) -> str fails { Error } {
         features: e.features.clone()
         shown: e.shown.clone()
         effects: e.effects.clone()
+        digits: digits_for_page(e.digits)
     }))
 }
 
 /// Questions a model of amounts about rows whose true amount is known.
-pub fn Model.amount_exam(m: Model, t: Table, title: str) -> AmountExam fails { Error } {
+pub fn Model.amount_exam(m: Model, t: Table, title: str) -> AmountExam fails { Error } { m.amount_exam_with(t, title, .Usual)? }
+
+/// The same with as many digits as you like.
+pub fn Model.amount_exam_with(m: Model, t: Table, title: str, digits: Digits) -> AmountExam fails { Error } {
     if !m.classes.is_empty() { fail .WrongTask }
     let known = t.drop_missing([m.target.clone()])?
     let features = features_of(m.recipe)
@@ -155,13 +173,14 @@ pub fn Model.amount_exam(m: Model, t: Table, title: str) -> AmountExam fails { E
         truth: known.numbers(m.target)?
         answers: m.raw(known)?.data
         features
-        shown: shown_cells(known, features)?
+        shown: shown_cells(known, features, digits)?
         effects: m.amount_effects(known)?
+        digits
     }
 }
 
-priv fn shown_cells(t: Table, features: [str]) -> Vec<str> fails { Error } {
+priv fn shown_cells(t: Table, features: [str], digits: Digits) -> Vec<str> fails { Error } {
     let out: Vec<str> = []
-    for r in 0..t.rows { for f in features { out.push(short(t.cell(f, r)?)) } }
+    for r in 0..t.rows { for f in features { out.push(cell_text(t.cell(f, r)?, digits)) } }
     out
 }

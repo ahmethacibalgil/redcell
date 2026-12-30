@@ -23,6 +23,7 @@ blood check && blood test redcell && blood lint && sh tools/install_test.sh
 
 `examples/decisions` is not a workspace member: it fetches `redcell` and `cel` from GitHub.
 
+- In a chart, write numbers with `on_chart`, `on_hover` or `on_axis`, so that `Chart.digits` can change them. Red (`--c0`) is only for what a reader should see first.
 - `core/adversarial_tests.blood` holds what an attacker would send. Add to it whenever text reaches a new page.
 - `blood bench benchmarks` measures the main steps.
 

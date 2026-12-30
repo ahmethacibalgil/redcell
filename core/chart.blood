@@ -2,22 +2,64 @@
 namespace redcell
 
 /// A finished drawing. It needs no other file and follows light and dark mode.
-pub struct Chart { pub title: str, priv body: str, priv width: f64 = WIDE, priv height: f64 = TALL }
+pub struct Chart { pub title: str, priv body: str, priv width: f64 = WIDE, priv height: f64 = TALL, priv detail: Digits = .Usual }
+
+/// How exactly charts and pages write numbers.
+@derive(Copy) pub enum Digits {
+    /// Three digits that matter on a chart, such as `145K`, and six where a pointer rests.
+    Usual
+    /// This many digits that matter: with 6, `144.773K`. Whole numbers below 10,000 are never cut.
+    Count(u64)
+    /// Every digit there is, without K, M or B.
+    All
+}
 
 const WIDE: f64 = 640.0
 const TALL: f64 = 400.0
 const LEFT: f64 = 72.0
 const RIGHT: f64 = 620.0
-const TOP: f64 = 56.0
+const TOP: f64 = 74.0
 const BOTTOM: f64 = 348.0
 /// More colors than this cannot be told apart by everyone when points mix.
 const COLORS: u64 = 3
 
-const STYLE: str = ".hs{color-scheme:light dark;--paper:#fff;--ink:#191919;--soft:#666;--grid:#e6e6e6;--c0:#c2183a;--c1:#257de0;--c2:#e0a100;--none:#efefef;background:var(--paper)}@media(prefers-color-scheme:dark){.hs{--paper:#191919;--ink:#efefef;--soft:#9c9c9c;--grid:#333;--c0:#e0567f;--c1:#338ced;--c2:#c98f10;--none:#383838}}.hs text{fill:var(--soft);font:12px system-ui,sans-serif}.hs .head{fill:var(--ink);font-size:15px;font-weight:600}.hs .dot{stroke:var(--paper);stroke-width:1.5}.hs .grid{stroke:var(--grid)}.hs .mid{text-anchor:middle}.hs .end{text-anchor:end}"
+const STYLE: str = ".hs{color-scheme:light dark;--paper:#f7f5f2;--ink:#1a1716;--soft:#6b6460;--grid:#ddd8d2;--mute:#cdc6be;--bone:#7d746b;--c0:#c2183a;--c1:#7d746b;--c2:#c07a00;--cold:#257de0;--none:#e9e5e0;background:var(--paper)}@media(prefers-color-scheme:dark){.hs{--paper:#0e0d0d;--ink:#f1ece6;--soft:#958d87;--grid:#2a2726;--mute:#4b4542;--bone:#cfc6b8;--c0:#e8304f;--c1:#cfc6b8;--c2:#c98f10;--cold:#4a97ee;--none:#262322}}.hs text{fill:var(--soft);font:13px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.hs .head{fill:var(--ink);font-size:15px;font-weight:600}.hs .dot{stroke:var(--paper);stroke-width:1.5}.hs .ring{fill:var(--paper);fill-opacity:.35;stroke-width:1.6}.hs .grid{stroke:var(--grid)}.hs .rule{stroke:var(--grid);stroke-dasharray:1 5;stroke-linecap:round}.hs .mid{text-anchor:middle}.hs .end{text-anchor:end}.hs .said{fill:var(--ink)}.hs .main{fill:var(--c0);font-weight:600}.hs .halo{paint-order:stroke;stroke:var(--paper);stroke-width:5px;stroke-linejoin:round}"
+
+/// Dots fill what is context, stripes what is only room. Red is kept for what a reader should see first.
+const FILLS: str = "<defs><pattern id=\"hs-dots\" width=\"4\" height=\"4\" patternUnits=\"userSpaceOnUse\"><rect width=\"4\" height=\"4\" fill=\"var(--mute)\" fill-opacity=\".45\"/><circle cx=\"1\" cy=\"1\" r=\".8\" fill=\"var(--bone)\" fill-opacity=\".75\"/><circle cx=\"3\" cy=\"3\" r=\".8\" fill=\"var(--bone)\" fill-opacity=\".75\"/></pattern><pattern id=\"hs-room\" width=\"5\" height=\"5\" patternUnits=\"userSpaceOnUse\" patternTransform=\"rotate(45)\"><line x1=\"0\" x2=\"0\" y1=\"0\" y2=\"5\" stroke=\"var(--grid)\" stroke-width=\"2\"/></pattern></defs>"
+
+/// Stands around a number whose digits are chosen when the chart is written. No text can hold one, as `escape` takes it out.
+const NUMBER_SIGN: str = "\u{1}"
+
+/// A number on the chart, one to rest a pointer on, and one of an axis.
+priv fn on_chart(x: f64) -> str { "${NUMBER_SIGN}v${number_text(x)}${NUMBER_SIGN}" }
+priv fn on_hover(x: f64) -> str { "${NUMBER_SIGN}h${number_text(x)}${NUMBER_SIGN}" }
+priv fn on_axis(x: f64) -> str { "${NUMBER_SIGN}a${number_text(x)}${NUMBER_SIGN}" }
+
+/// The same drawing with its numbers written another way.
+pub fn Chart.digits(c: Chart, digits: Digits) -> Chart { Chart { detail: digits, ..c.clone() } }
+
+priv fn with_digits(body: str, d: Digits) -> str {
+    let out = ""
+    let is_number = false
+    for part in body.split(NUMBER_SIGN) {
+        if is_number {
+            let x = std.num.parse_f64(part[1..part.len()]) ?? 0.0
+            let (is_label, is_axis) = (part.starts_with("v"), part.starts_with("a"))
+            out.push(match d {
+                .All => number_text(x)
+                .Usual => if is_label { scaled(x, 3) } else if is_axis { label(x) } else { short(.Number(x)) }
+                .Count(n) => if is_label { scaled(x, n) } else if is_axis { label(x) } else { cut(x, std.num.max(n, 6)) }
+            })
+        } else { out.push(part) }
+        is_number = !is_number
+    }
+    out
+}
 
 priv fn escape(s: str) -> str {
     let a = s.replace("&", "&amp;").replace("<", "&lt;")
-    a.replace(">", "&gt;").replace("\"", "&quot;")
+    a.replace(">", "&gt;").replace("\"", "&quot;").replace(NUMBER_SIGN, "")
 }
 
 /// A text for a hover or a heading, cut so that a very long name cannot fill the page once per mark.
@@ -25,7 +67,7 @@ priv fn caption(s: str) -> str { escape(clipped(s, 80)) }
 
 /// The chart as a file of its own.
 pub fn Chart.svg(c: Chart) -> str {
-    "<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"hs\" viewBox=\"0 0 ${trim(c.width)} ${trim(c.height)}\" role=\"img\" aria-label=\"${caption(c.title)}\"><style>${STYLE}</style><text class=\"head\" x=\"16\" y=\"26\">${escape(clipped(c.title, 78))}</text>${c.body}</svg>"
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"hs\" viewBox=\"0 0 ${trim(c.width)} ${trim(c.height)}\" role=\"img\" aria-label=\"${caption(c.title)}\"><style>${STYLE}</style>${FILLS}<line class=\"grid\" x1=\"0\" x2=\"${trim(c.width)}\" y1=\"1\" y2=\"1\"/><rect width=\"32\" height=\"3\" fill=\"var(--c0)\"/><text class=\"head\" x=\"0\" y=\"28\">${escape(clipped(c.title, 68))}</text>${with_digits(c.body, c.detail)}</svg>"
 }
 
 /// Two decimals are finer than any screen.
@@ -51,9 +93,11 @@ priv fn clipped(s: str, most: u64) -> str {
 priv fn is_flat(a: f64, b: f64) -> bool { b - a <= std.f64.max(1e-12 * std.f64.max(std.f64.abs(a), std.f64.abs(b)), 1e-300) }
 
 /// Round steps that hold every number.
-priv fn axis(least: f64, most: f64, from: f64, to: f64) -> Axis {
+priv fn axis(least: f64, most: f64, from: f64, to: f64) -> Axis { stepped(least, most, from, to, 5.0) }
+
+priv fn stepped(least: f64, most: f64, from: f64, to: f64, parts: f64) -> Axis {
     let (a, b) = if is_flat(least, most) { (least - std.f64.max(std.f64.abs(least), 1.0) / 2.0, most + std.f64.max(std.f64.abs(most), 1.0) / 2.0) } else { (least, most) }
-    let raw = b / 5.0 - a / 5.0
+    let raw = b / parts - a / parts
     let power = std.f64.pow(10.0, std.f64.floor(std.f64.log10(raw)))
     let lead = raw / power
     let step = power * (if lead <= 1.0 { 1.0 } else if lead <= 2.0 { 2.0 } else if lead <= 5.0 { 5.0 } else { 10.0 })
@@ -62,7 +106,7 @@ priv fn axis(least: f64, most: f64, from: f64, to: f64) -> Axis {
 
 /// Round steps inside the range, which ends where the numbers end.
 priv fn snug(least: f64, most: f64, from: f64, to: f64) -> Axis {
-    let a = axis(least, most, from, to)
+    let a = stepped(least, most, from, to, 7.0)
     if is_flat(least, most) { a } else { Axis { low: least, high: most, ..a } }
 }
 
@@ -83,16 +127,35 @@ priv fn label(x: f64) -> str {
     short(.Number(x))
 }
 
+/// A number to read at a glance: so many digits that matter, whole numbers up to 9999 as they are.
+priv fn scaled(x: f64, digits: u64) -> str {
+    let size = std.f64.abs(x)
+    if size >= 1e9 { return "${cut(x / 1e9, digits)}B" }
+    if size >= 1e6 { return "${cut(x / 1e6, digits)}M" }
+    if size >= 1e4 { return "${cut(x / 1e3, digits)}K" }
+    cut(x, digits)
+}
+
+/// Decimals go once there are enough digits. The whole part stays.
+priv fn cut(x: f64, digits: u64) -> str {
+    let size = std.f64.abs(x)
+    if digits > 15 || size == 0.0 { return number_text(x) }
+    if size >= 1e15 || size < 1e-4 || size != size { return if digits <= 3 { short(.Number(x)) } else { number_text(x) } }
+    let places = std.f64.max(digits.to_f64() - 1.0 - std.f64.floor(std.f64.log10(size)), 0.0)
+    let unit = std.f64.pow(10.0, places)
+    number_text(std.f64.round(x * unit) / unit)
+}
+
 priv fn draw_down(a: Axis, name: str, mut out: str) {
     for t in ticks(a) {
         let y = trim(spot(a, t))
-        out.push("<line class=\"grid\" x1=\"${trim(LEFT)}\" x2=\"${trim(RIGHT)}\" y1=\"$y\" y2=\"$y\"/><text class=\"end\" x=\"${trim(LEFT - 8.0)}\" y=\"${trim(spot(a, t) + 4.0)}\">${label(t)}</text>")
+        out.push("<line class=\"${if t == a.low { "grid" } else { "rule" }}\" x1=\"${trim(LEFT)}\" x2=\"${trim(RIGHT)}\" y1=\"$y\" y2=\"$y\"/><text class=\"end\" x=\"${trim(LEFT - 8.0)}\" y=\"${trim(spot(a, t) + 4.0)}\">${on_axis(t)}</text>")
     }
-    out.push("<text x=\"16\" y=\"46\">${escape(clipped(name, 40))}</text>")
+    out.push("<text x=\"0\" y=\"50\">${escape(clipped(name, 28))}</text>")
 }
 
 priv fn draw_across(a: Axis, name: str, mut out: str) {
-    for t in ticks(a) { out.push("<text class=\"mid\" x=\"${trim(spot(a, t))}\" y=\"${trim(BOTTOM + 18.0)}\">${label(t)}</text>") }
+    for t in ticks(a) { out.push("<text class=\"mid\" x=\"${trim(spot(a, t))}\" y=\"${trim(BOTTOM + 18.0)}\">${on_axis(t)}</text>") }
     out.push("<text class=\"mid\" x=\"${trim((LEFT + RIGHT) / 2.0)}\" y=\"${trim(BOTTOM + 38.0)}\">${escape(clipped(name, 60))}</text>")
 }
 
@@ -132,13 +195,20 @@ pub fn Table.histogram(t: Table, name: str) -> Chart fails { Error } {
     let y = axis(0.0, tallest.to_f64(), BOTTOM, TOP)
     let out = ""
     draw_down(y, "rows", mut out)
+    // The bar that holds the median is the one to find.
+    let middle = quantile_sorted(s, 0.5)
+    let is_marked = false
     for i in 0..bars {
         let (a, b) = if width == 0.0 { (low, low) } else { (low + width * i.to_f64(), low + width * (i + 1).to_f64()) }
         let (left, right) = if width == 0.0 { (spot(x, low) - 12.0, spot(x, low) + 12.0) } else { (spot(x, a) + 1.0, spot(x, b) - 1.0) }
         let top = spot(y, heights[i].to_f64())
         if heights[i] == 0 { continue }
-        out.push("<rect x=\"${trim(left)}\" y=\"${trim(top)}\" width=\"${trim(std.f64.max(right - left, 1.0))}\" height=\"${trim(BOTTOM - top)}\" fill=\"var(--c0)\"><title>${short(.Number(a))} to ${short(.Number(b))}: ${heights[i]} rows</title></rect>")
+        let is_here = !is_marked && (b >= middle || i + 1 == bars)
+        if is_here { is_marked = true }
+        out.push("<rect x=\"${trim(left)}\" y=\"${trim(top)}\" width=\"${trim(std.f64.max(right - left, 1.0))}\" height=\"${trim(BOTTOM - top)}\" fill=\"${if is_here { "var(--c0)" } else { "url(#hs-dots)" }}\"><title>${on_hover(a)} to ${on_hover(b)}: ${heights[i]} rows</title></rect>")
+        if !is_here { out.push("<rect x=\"${trim(left)}\" y=\"${trim(top)}\" width=\"${trim(std.f64.max(right - left, 1.0))}\" height=\"2\" fill=\"var(--bone)\"/>") }
     }
+    out.push("<text class=\"end main\" x=\"${trim(RIGHT)}\" y=\"50\">median ${on_chart(middle)}</text>")
     draw_across(x, name, mut out)
     Chart { title: "Distribution of $name", body: out }
 }
@@ -159,13 +229,13 @@ priv fn colored(t: Table, by: str) -> (Vec<str>, bool) fails { Error } {
 }
 
 priv fn draw_legend(names: [str], has_rest: bool, has_gaps: bool, mut out: str) {
-    let x: f64 = 200.0
+    let x: f64 = 236.0
     for i in 0..names.len() + (if has_rest { 1u64 } else { 0u64 }) {
         let name = if i < names.len() { clipped(names[i], 18) } else { "all others" }
-        out.push("<circle cx=\"${trim(x)}\" cy=\"42\" r=\"5\" fill=\"var(--c$i)\"/><text x=\"${trim(x + 10.0)}\" y=\"46\">${caption(name)}</text>")
-        x += 34.0 + 7.0 * letters(name).to_f64()
+        out.push("<circle${if i == 1 { " class=\"ring\" stroke=\"var(--c1)\"" } else { " fill=\"var(--c$i)\"" }} cx=\"${trim(x)}\" cy=\"46\" r=\"5\"/><text x=\"${trim(x + 11.0)}\" y=\"50\">${caption(name)}</text>")
+        x += 34.0 + 7.9 * letters(name).to_f64()
     }
-    if has_gaps { out.push("<circle cx=\"${trim(x)}\" cy=\"42\" r=\"5\" fill=\"var(--soft)\"/><text x=\"${trim(x + 10.0)}\" y=\"46\">missing</text>") }
+    if has_gaps { out.push("<circle cx=\"${trim(x)}\" cy=\"46\" r=\"3\" fill=\"var(--soft)\"/><text x=\"${trim(x + 11.0)}\" y=\"50\">missing</text>") }
 }
 
 /// More dots than this only slow the page down.
@@ -191,7 +261,7 @@ pub fn Table.scatter(t: Table, across: str, up: str, by: str) -> Chart fails { E
     let (names, has_rest): (Vec<str>, bool) = if by.is_empty() { ([], false) } else { colored(t, by)? }
     if !by.is_empty() { draw_legend(names, has_rest, t.data(by)?.missing() > 0, mut out) }
     // Many dots on one spot show as a darker one.
-    let strength = if rows.len() > 400 { 0.45f64 } else { 0.8f64 }
+    let strength = if rows.len() > 400 { 0.7f64 } else { 0.9f64 }
     for r in rows {
         let color = "--c0"
         let who = ""
@@ -201,13 +271,36 @@ pub fn Table.scatter(t: Table, across: str, up: str, by: str) -> Chart fails { E
             for k in 0..names.len() { if names[k] == own { color = "--c$k" } }
             who = if own.is_empty() { ", no $by" } else { ", $own" }
         }
-        out.push("<circle class=\"dot\" cx=\"${trim(spot(x, a[r]))}\" cy=\"${trim(spot(y, b[r]))}\" r=\"4\" fill=\"var($color)\" fill-opacity=\"$strength\"><title>row $r: ${caption(across)} ${short(.Number(a[r]))}, ${caption(up)} ${short(.Number(b[r]))}${caption(who)}</title></circle>")
+        out.push("<circle class=\"dot\" cx=\"${trim(spot(x, a[r]))}\" cy=\"${trim(spot(y, b[r]))}\" ${if color == "--c1" { "r=\"3.4\" style=\"fill:var(--paper);fill-opacity:.35;stroke:var(--c1);stroke-width:1.5;stroke-opacity:$strength\"" } else { "r=\"4\" fill=\"var($color)\" fill-opacity=\"$strength\"" }}><title>row $r: ${caption(across)} ${on_hover(a[r])}, ${caption(up)} ${on_hover(b[r])}${caption(who)}</title></circle>")
     }
     draw_across(x, across, mut out)
     let note = if all_rows > MOST_DOTS { " (${MOST_DOTS} of $all_rows rows)" } else { "" }
     // The note must not fall off the end of a long title.
     let title = if note.is_empty() { "$up by $across" } else { "${clipped(up, 20)} by ${clipped(across, 20)}$note" }
     Chart { title, body: out }
+}
+
+/// The highest, the lowest and the last number of a line, written where they are.
+priv fn ends(x: Axis, y: Axis, a: [f64], v: [f64], known: [u64]) -> str {
+    let (top, low, last) = (known[0], known[0], known[known.len() - 1])
+    for r in known {
+        if v[r] > v[top] { top = r }
+        if v[r] < v[low] { low = r }
+    }
+    let out = ""
+    let taken: Vec<(f64, f64)> = []
+    for (r, is_top) in [(top, true), (low, false), (last, v[last] * 2.0 >= v[top] + v[low])] {
+        let (px, py) = (spot(x, a[r]), spot(y, v[r]))
+        let is_free = true
+        // Two labels in one place cannot be read, so the first one stays.
+        for q in taken { if std.f64.abs(q.0 - px) < 58.0 && std.f64.abs(q.1 - py) < 34.0 { is_free = false } }
+        if !is_free { continue }
+        taken.push((px, py))
+        let side = if px > RIGHT - 30.0 { "end " } else if px < LEFT + 30.0 { "" } else { "mid " }
+        let down = if is_top || py > BOTTOM - 24.0 { -12.0 } else { 22.0 }
+        out.push("<circle class=\"dot\" cx=\"${trim(px)}\" cy=\"${trim(py)}\" r=\"5\" fill=\"var(--c0)\"/><text class=\"${side}halo said\" x=\"${trim(px)}\" y=\"${trim(py + down)}\">${on_chart(v[r])}</text>")
+    }
+    out
 }
 
 /// Up to three columns of numbers as lines over another one. A missing number breaks its line.
@@ -224,6 +317,7 @@ pub fn Table.lines(t: Table, across: str, up: [str]) -> Chart fails { Error } {
     let out = ""
     draw_down(y, if up.len() == 1 { up[0] } else { "" }, mut out)
     if up.len() > 1 { draw_legend(up, false, false, mut out) }
+    let marks = ""
     for k in 0..up.len() {
         let v = ordered.numbers(up[k])?
         let trace = ""
@@ -239,11 +333,15 @@ pub fn Table.lines(t: Table, across: str, up: [str]) -> Chart fails { Error } {
             trace.push("$px $py")
             is_open = true
             // Beyond this many points a pointer could not pick one anyway.
-            if v.len() <= MOST_DOTS { dots.push("<circle cx=\"$px\" cy=\"$py\" r=\"7\" fill=\"var(--c$k)\" fill-opacity=\"0\"><title>${caption(across)} ${short(.Number(a[r]))}: ${caption(up[k])} ${short(.Number(v[r]))}</title></circle>") }
+            if v.len() <= MOST_DOTS { dots.push("<circle cx=\"$px\" cy=\"$py\" r=\"7\" fill=\"var(--c$k)\" fill-opacity=\"0\"><title>${caption(across)} ${on_hover(a[r])}: ${caption(up[k])} ${on_hover(v[r])}</title></circle>") }
         }
+        let known = [q for q in 0..v.len() if fits(v[q]) && fits(a[q])]
+        if known.len() <= 40 { for q in known { out.push("<circle cx=\"${trim(spot(x, a[q]))}\" cy=\"${trim(spot(y, v[q]))}\" r=\"2.6\" fill=\"var(--c$k)\"/>") } }
+        if up.len() == 1 && known.len() > 1 { marks = ends(x, y, a, v, known) }
         out.push("<path d=\"$trace\" fill=\"none\" stroke=\"var(--c$k)\" stroke-width=\"2\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>")
         out.push(dots)
     }
+    out.push(marks)
     draw_across(x, across, mut out)
     Chart { title: "${std.text.join(up.to_vec(), ", ")} by $across", body: out }
 }
@@ -259,25 +357,37 @@ pub fn Table.bars(t: Table, names: str, sizes: str) -> Chart fails { Error } {
         least = std.f64.min(least, v[r])
         most = std.f64.max(most, v[r])
     }
-    let (from, to): (f64, f64) = (if least < 0.0 { 230.0 } else { 180.0 }, 560.0)
+    let (from, to): (f64, f64) = (if least < 0.0 { 260.0 } else { 188.0 }, 556.0)
     let reach = if most > least { most - least } else { 1.0 }
     let zero = from - least / reach * (to - from)
+    // Few bars share the height of the other charts, so that a row of charts has no holes.
+    let slot = std.f64.max(std.f64.min((BOTTOM + 38.0 - 66.0) / rows.len().to_f64(), 74.0), 26.0)
+    let thick = std.f64.min(slot - 8.0, 26.0)
+    let bottom = 66.0 + slot * rows.len().to_f64()
+    let furthest = std.f64.max(most, -least)
     let out = ""
-    out.push("<text x=\"16\" y=\"46\">${escape(clipped(sizes, 60))}</text>")
+    out.push("<text x=\"0\" y=\"50\">${escape(clipped(sizes, 60))}</text>")
     for i in 0..rows.len() {
         let r = rows[i]
-        let y = 62.0 + 26.0 * i.to_f64()
+        let y = 66.0 + slot * i.to_f64() + (slot - thick) / 2.0
         let length = std.f64.abs(v[r]) / reach * (to - from)
         let name = t.cell(names, r)?.text()
-        let shown = if name.is_empty() { "(missing)" } else { clipped(name, 22) }
+        let shown = if name.is_empty() { "(missing)" } else { clipped(name, 21) }
         let left = if v[r] < 0.0 { zero - length } else { zero }
-        let color = if v[r] < 0.0 { "--c1" } else { "--c0" }
-        out.push("<text class=\"end\" x=\"168\" y=\"${trim(y + 13.0)}\">${escape(shown)}</text><rect x=\"${trim(left)}\" y=\"${trim(y)}\" width=\"${trim(std.f64.max(length, 1.0))}\" height=\"18\" rx=\"3\" fill=\"var($color)\"><title>${caption(name)}: ${short(.Number(v[r]))}</title></rect>")
-        if v[r] < 0.0 { out.push("<text x=\"${trim(zero + 6.0)}\" y=\"${trim(y + 13.0)}\">${label(v[r])}</text>") }
-        else { out.push("<text x=\"${trim(zero + length + 6.0)}\" y=\"${trim(y + 13.0)}\">${label(v[r])}</text>") }
+        let is_most = std.f64.abs(v[r]) == furthest && furthest > 0.0
+        let fill = if v[r] < 0.0 { "var(--cold)" } else if is_most { "var(--c0)" } else { "url(#hs-dots)" }
+        let base = trim(y + thick / 2.0 + 4.5)
+        // Stripes show how much is left to the longest bar.
+        if least == 0.0 && !is_most { out.push("<rect x=\"${trim(zero + length)}\" y=\"${trim(y)}\" width=\"${trim(to - zero - length)}\" height=\"${trim(thick)}\" fill=\"url(#hs-room)\"/>") }
+        out.push("<text class=\"end${if is_most { " said" } else { "" }}\" x=\"176\" y=\"$base\">${escape(shown)}</text><rect x=\"${trim(left)}\" y=\"${trim(y)}\" width=\"${trim(std.f64.max(length, 1.0))}\" height=\"${trim(thick)}\" fill=\"$fill\"><title>${caption(name)}: ${on_hover(v[r])}</title></rect>")
+        if v[r] >= 0.0 && !is_most { out.push("<rect x=\"${trim(zero + std.f64.max(length - 2.0, 0.0))}\" y=\"${trim(y)}\" width=\"2\" height=\"${trim(thick)}\" fill=\"var(--bone)\"/>") }
+        // At the right edge a label ends there, however long it is.
+        let is_inside = least < 0.0 && (v[r] < 0.0 || zero + length < 470.0)
+        let at = if !is_inside { WIDE } else if v[r] < 0.0 { zero + 8.0 } else { zero + length + 8.0 }
+        out.push("<text class=\"halo ${if is_inside { "" } else { "end " }}${if is_most && v[r] > 0.0 { "main" } else { "said" }}\" x=\"${trim(at)}\" y=\"$base\">${on_chart(v[r])}</text>")
     }
-    out.push("<line class=\"grid\" x1=\"${trim(zero)}\" x2=\"${trim(zero)}\" y1=\"56\" y2=\"${trim(62.0 + 26.0 * rows.len().to_f64())}\"/>")
-    Chart { title: "$sizes by $names", body: out, height: 76.0 + 26.0 * rows.len().to_f64() }
+    if least < 0.0 { out.push("<line class=\"grid\" x1=\"${trim(zero)}\" x2=\"${trim(zero)}\" y1=\"60\" y2=\"${trim(bottom)}\"/>") }
+    Chart { title: "$sizes by $names", body: out, height: std.f64.max(bottom + 14.0, TALL) }
 }
 
 /// The middle half, the median and the reach of the numbers of each group. Dots are outliers. At most 12 groups.
@@ -296,7 +406,7 @@ pub fn Table.boxes(t: Table, sizes: str, by: str) -> Chart fails { Error } {
         let middle = LEFT + slot * (i.to_f64() + 0.5)
         let own = t.cell(by, groups[i][0])?.text()
         let name = if own.is_empty() { "(missing)" } else { own }
-        let most = std.num.max((slot / 7.5).to_u64(), 3)
+        let most = std.num.max((slot / 8.2).to_u64(), 3)
         out.push("<text class=\"mid\" x=\"${trim(middle)}\" y=\"${trim(BOTTOM + 18.0)}\">${escape(clipped(name, most))}</text>")
         if g.is_empty() { continue }
         let (low, mid, high) = (quantile_sorted(g, 0.25), quantile_sorted(g, 0.5), quantile_sorted(g, 0.75))
@@ -304,10 +414,13 @@ pub fn Table.boxes(t: Table, sizes: str, by: str) -> Chart fails { Error } {
         let inside = [x for x in g if x >= low - margin && x <= high + margin]
         let (least, most_inside) = (inside[0], inside[inside.len() - 1])
         let half = std.f64.min(slot * 0.3, 32.0)
-        out.push("<line x1=\"${trim(middle)}\" x2=\"${trim(middle)}\" y1=\"${trim(spot(y, least))}\" y2=\"${trim(spot(y, most_inside))}\" stroke=\"var(--soft)\"/>")
-        out.push("<rect x=\"${trim(middle - half)}\" y=\"${trim(spot(y, high))}\" width=\"${trim(half * 2.0)}\" height=\"${trim(std.f64.max(spot(y, low) - spot(y, high), 1.0))}\" rx=\"3\" fill=\"var(--c0)\"><title>${caption(name)}: median ${short(.Number(mid))}, middle half ${short(.Number(low))} to ${short(.Number(high))}, ${g.len()} rows</title></rect>")
-        out.push("<line x1=\"${trim(middle - half)}\" x2=\"${trim(middle + half)}\" y1=\"${trim(spot(y, mid))}\" y2=\"${trim(spot(y, mid))}\" stroke=\"var(--paper)\" stroke-width=\"2\"/>")
-        for x in g { if x < least || x > most_inside { out.push("<circle class=\"dot\" cx=\"${trim(middle)}\" cy=\"${trim(spot(y, x))}\" r=\"4\" fill=\"var(--c0)\"><title>${caption(name)}: ${short(.Number(x))}</title></circle>") } }
+        out.push("<line x1=\"${trim(middle)}\" x2=\"${trim(middle)}\" y1=\"${trim(spot(y, least))}\" y2=\"${trim(spot(y, most_inside))}\" stroke=\"var(--bone)\"/>")
+        // The box covers the line behind it, as its dots let it through.
+        out.push("<rect x=\"${trim(middle - half)}\" y=\"${trim(spot(y, high))}\" width=\"${trim(half * 2.0)}\" height=\"${trim(std.f64.max(spot(y, low) - spot(y, high), 1.0))}\" fill=\"var(--paper)\"/>")
+        out.push("<rect x=\"${trim(middle - half)}\" y=\"${trim(spot(y, high))}\" width=\"${trim(half * 2.0)}\" height=\"${trim(std.f64.max(spot(y, low) - spot(y, high), 1.0))}\" fill=\"url(#hs-dots)\" stroke=\"var(--bone)\"><title>${caption(name)}: median ${on_hover(mid)}, middle half ${on_hover(low)} to ${on_hover(high)}, ${g.len()} rows</title></rect>")
+        out.push("<line x1=\"${trim(middle - half)}\" x2=\"${trim(middle + half)}\" y1=\"${trim(spot(y, mid))}\" y2=\"${trim(spot(y, mid))}\" stroke=\"var(--c0)\" stroke-width=\"3\"/>")
+        if slot >= 2.0 * half + 44.0 { out.push("<text class=\"halo main\" x=\"${trim(middle + half + 6.0)}\" y=\"${trim(spot(y, mid) + 4.5)}\">${on_chart(mid)}</text>") }
+        for x in g { if x < least || x > most_inside { out.push("<circle class=\"dot\" cx=\"${trim(middle)}\" cy=\"${trim(spot(y, x))}\" r=\"3.4\" style=\"fill:var(--paper);stroke:var(--bone)\"><title>${caption(name)}: ${on_hover(x)}</title></circle>") } }
     }
     out.push("<text class=\"mid\" x=\"${trim((LEFT + RIGHT) / 2.0)}\" y=\"${trim(BOTTOM + 38.0)}\">${escape(clipped(by, 60))}</text>")
     Chart { title: "$sizes by $by", body: out }
@@ -331,9 +444,10 @@ pub fn Table.heat(t: Table, link: Link) -> Chart fails { Error } {
             let r = c.columns[j + 1].data.at(i)
             let strength = if r is .Number(v) { std.f64.abs(v) } else { 0.0 }
             let is_low = if r is .Number(v) { v < 0.0 } else { false }
-            let color = if is_low { "--c1" } else { "--c0" }
+            let color = if is_low { "--cold" } else { "--c0" }
             let said = if r is .Number(v) { trim(v) } else { "none" }
-            out.push("<rect x=\"${trim(x + 1.0)}\" y=\"${trim(y + 1.0)}\" width=\"${trim(side - 2.0)}\" height=\"${trim(side - 2.0)}\" rx=\"2\" fill=\"color-mix(in oklab,var($color) ${trim(strength * 100.0)}%,var(--none))\"><title>${caption(down)} and ${caption(c.columns[j + 1].name)}: $said</title></rect>")
+            let exact = if r is .Number(v) { on_hover(v) } else { "none" }
+            out.push("<rect x=\"${trim(x + 1.0)}\" y=\"${trim(y + 1.0)}\" width=\"${trim(side - 2.0)}\" height=\"${trim(side - 2.0)}\" rx=\"2\" fill=\"color-mix(in oklab,var($color) ${trim(strength * 100.0)}%,var(--none))\"><title>${caption(down)} and ${caption(c.columns[j + 1].name)}: $exact</title></rect>")
             if side >= 36.0 && i != j {
                 // Black or white, whichever the strength of the fill leaves readable.
                 let ink = if strength > 0.55 { "#fff" } else { "var(--ink)" }

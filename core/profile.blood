@@ -2,7 +2,10 @@
 namespace redcell
 
 /// The first rows as an HTML table.
-pub fn Table.html(t: Table, rows: u64) -> str {
+pub fn Table.html(t: Table, rows: u64) -> str { t.html_with(rows, .Usual) }
+
+/// The same with as many digits as you like.
+pub fn Table.html_with(t: Table, rows: u64, digits: Digits) -> str {
     let out = "<div class=\"scroll\"><table><tr>"
     for c in t.columns { out.push("<th>${caption(c.name)}</th>") }
     out.push("</tr>")
@@ -10,13 +13,18 @@ pub fn Table.html(t: Table, rows: u64) -> str {
         out.push("<tr>")
         for c in t.columns {
             if c.data.is_missing(r) { out.push("<td class=\"gone\">-</td>") }
-            else if c.data is .Numbers(_) { out.push("<td class=\"n\">${short(c.data.at(r))}</td>") }
+            else if c.data is .Numbers(_) { out.push("<td class=\"n\">${cell_text(c.data.at(r), digits)}</td>") }
             else { out.push("<td>${escape(clipped(c.data.at(r).text(), 60))}</td>") }
         }
         out.push("</tr>")
     }
     out.push("</table></div>")
     out
+}
+
+priv fn cell_text(c: Cell, digits: Digits) -> str {
+    let .Number(x) = c else { return short(c) }
+    match digits { .Usual => short(c), .Count(n) => cut(x, n), .All => number_text(x) }
 }
 
 /// What a careful reader would want to know before trusting the table, in plain words.
@@ -57,7 +65,7 @@ pub fn Table.warnings(t: Table) -> Vec<str> fails { Error } {
     out
 }
 
-const LOOK: str = "body{margin:0;background:#fafafa;color:#191919;font:15px/1.5 system-ui,sans-serif}main{max-width:1080px;margin:0 auto;padding:32px 20px 64px}h1{font-size:26px;line-height:1.2;margin:0 0 4px}h2{font-size:18px;margin:36px 0 12px}p{margin:0;color:#666}.grid2{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,460px),1fr));gap:20px;align-items:start}.hs{width:100%;height:auto;display:block;border-radius:8px}.scroll{overflow-x:auto}table{border-collapse:collapse;font-size:13px}th,td{padding:4px 14px 4px 0;text-align:left;border-bottom:1px solid #e6e6e6;white-space:nowrap}th{font-weight:500;color:#666}.n{text-align:right;font-variant-numeric:tabular-nums}.gone{color:#999}ul{margin:0;padding-left:20px}#tip{position:fixed;pointer-events:none;background:#191919;color:#fff;font-size:13px;padding:4px 9px;border-radius:5px;max-width:320px;display:none;z-index:2}@media(prefers-color-scheme:dark){body{background:#111;color:#efefef}p,th{color:#9c9c9c}th,td{border-color:#333}#tip{background:#efefef;color:#191919}}"
+const LOOK: str = "body{margin:0;--bg:#f7f5f2;--ink:#1a1716;--soft:#6b6460;--grid:#ddd8d2;--red:#c2183a;background:var(--bg);color:var(--ink);font:14px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}main{max-width:1120px;margin:0 auto;padding:44px 24px 80px}h1{font-size:26px;line-height:1.25;margin:0 0 6px;display:flex;gap:14px;align-items:center}h1:before{content:'';flex:none;width:20px;height:20px;border-radius:50%;background:radial-gradient(circle,color-mix(in oklab,var(--red) 55%,#000) 0 22%,var(--red) 62%)}h2{font-size:14px;text-transform:uppercase;letter-spacing:.06em;margin:52px 0 16px}p{margin:0;color:var(--soft)}.grid2{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,460px),1fr));gap:36px 32px;align-items:start}.hs{width:100%;height:auto;display:block}p+.grid2,p+.hs,p+.scroll{margin-top:22px}.scroll{overflow-x:auto}table{border-collapse:collapse;font-size:13px}th,td{padding:5px 18px 5px 0;text-align:left;border-bottom:1px solid var(--grid);white-space:nowrap}th{font-weight:500;color:var(--soft)}.n{text-align:right;font-variant-numeric:tabular-nums}.gone{color:var(--red)}ul{margin:0;padding:0;list-style:none}li{padding:3px 0 3px 22px;position:relative}li:before{content:'';position:absolute;left:2px;top:.72em;border:5px solid transparent;border-left-color:var(--red)}.facts{display:flex;flex-wrap:wrap;gap:12px 44px;margin:22px 0 0}.facts b{display:block;font-size:30px;line-height:1.2;font-weight:600}.facts span{color:var(--soft)}.facts .hot b{color:var(--red)}#tip{position:fixed;pointer-events:none;background:var(--ink);color:var(--bg);font-size:13px;padding:4px 9px;max-width:320px;display:none;z-index:2}@media(prefers-color-scheme:dark){body{--bg:#0e0d0d;--ink:#f1ece6;--soft:#958d87;--grid:#2a2726;--red:#e8304f}}"
 
 /// Browsers show a title late and small, so the page shows it itself.
 const TIP: str = "const tip=document.getElementById('tip');for(const t of document.querySelectorAll('svg title')){t.parentNode.dataset.tip=t.textContent;t.remove()}addEventListener('pointermove',e=>{const m=e.target.closest&&e.target.closest('[data-tip]');if(!m){tip.style.display='none';return}tip.textContent=m.dataset.tip;tip.style.display='block';tip.style.left=Math.min(e.clientX+14,innerWidth-tip.offsetWidth-8)+'px';tip.style.top=Math.min(e.clientY+14,innerHeight-tip.offsetHeight-8)+'px'})"
@@ -68,17 +76,41 @@ priv fn page_of(title: str, body: str) -> str {
 
 /// Charts on one page, with a tooltip on every mark.
 pub fn page(title: str, charts: [Chart]) -> str {
-    let body = "<div class=\"grid2\" style=\"margin-top:24px\">"
+    let body = "<div class=\"grid2\" style=\"margin-top:32px\">"
     for c in charts { body.push(c.svg()) }
     body.push("</div>")
     page_of(title, body)
 }
 
+/// Numbers of a summary at the length a reader needs.
+priv fn shortened(t: Table) -> Table {
+    let columns: Vec<Column> = []
+    for c in t.columns {
+        let data = if c.data is .Numbers(v) { Data.Numbers([to_read(x) for x in v]) } else { c.data.clone() }
+        columns.push(Column { name: c.name.clone(), data })
+    }
+    Table { columns, rows: t.rows }
+}
+
+/// A summary as a table on the page.
+priv fn summary_html(t: Table, digits: Digits) -> str { if digits is .Usual { shortened(t).html(1000) } else { t.html_with(1000, digits) } }
+
+priv fn to_read(x: f64) -> f64 {
+    let size = std.f64.abs(x)
+    if x != x || size >= 1e13 || size < 1e-9 { return x }
+    if size >= 1.0 { return std.f64.round(x * 100.0) / 100.0 }
+    let unit = std.f64.pow(10.0, 3.0 - std.f64.floor(std.f64.log10(size)))
+    std.f64.round(x * unit) / unit
+}
+
 /// Everything step one has to say about a table, on one page.
-pub fn Table.profile(t: Table, title: str) -> str fails { Error } {
+pub fn Table.profile(t: Table, title: str) -> str fails { Error } { t.profile_with(title, .Usual)? }
+
+/// The same with as many digits as you like.
+pub fn Table.profile_with(t: Table, title: str, digits: Digits) -> str fails { Error } {
     let gone: u64 = 0
     for c in t.columns { gone += c.data.missing() }
-    let body = "<p>${t.rows} rows, ${t.columns.len()} columns, $gone missing cells.</p><h2>Worth a look</h2>"
+    let body = "<div class=\"facts\"><div><b>${t.rows}</b><span>rows</span></div><div><b>${t.columns.len()}</b><span>columns</span></div><div${if gone > 0 { " class=\"hot\"" } else { "" }}><b>$gone</b><span>missing cells</span></div></div><h2>Worth a look</h2>"
     let found = t.warnings()?
     if found.is_empty() { body.push("<p>Nothing stands out.</p>") }
     else {
@@ -86,21 +118,21 @@ pub fn Table.profile(t: Table, title: str) -> str fails { Error } {
         for w in found { body.push("<li>${escape(clipped(w, 300))}</li>") }
         body.push("</ul>")
     }
-    body.push("<h2>First rows</h2>${t.html(8)}<h2>Columns</h2>${t.info()?.html(1000)}")
+    body.push("<h2>First rows</h2>${t.html_with(8, digits)}<h2>Columns</h2>${summary_html(t.info()?, digits)}")
     let numbers = t.describe()?
-    if numbers.rows > 0 { body.push("<h2>Numbers</h2>${numbers.html(1000)}") }
+    if numbers.rows > 0 { body.push("<h2>Numbers</h2>${summary_html(numbers, digits)}") }
     let texts = t.describe_texts()?
     if texts.rows > 0 { body.push("<h2>Texts and flags</h2>${texts.html(1000)}") }
     body.push("<h2>Shapes</h2><div class=\"grid2\">")
     for c in t.columns {
         if c.data.missing() == t.rows { continue }
-        if c.data is .Numbers(v) { if !finite(v).is_empty() { body.push(t.histogram(c.name)?.svg()) } }
+        if c.data is .Numbers(v) { if !finite(v).is_empty() { body.push(t.histogram(c.name)?.digits(digits).svg()) } }
         else {
             let top = t.value_counts(c.name)?.head(10)
-            body.push(Chart { title: "Most common: ${c.name}", ..top.bars(c.name, top.columns[1].name)? }.svg())
+            body.push(Chart { title: "Most common: ${c.name}", ..top.bars(c.name, top.columns[1].name)? }.digits(digits).svg())
         }
     }
     body.push("</div>")
-    if numbers.rows >= 2 && numbers.rows <= 20 { body.push("<h2>Links</h2><div style=\"max-width:640px\">${t.heat(.Straight)?.svg()}</div>") }
+    if numbers.rows >= 2 && numbers.rows <= 20 { body.push("<h2>Links</h2><div style=\"max-width:640px\">${t.heat(.Straight)?.digits(digits).svg()}</div>") }
     page_of(title, body)
 }

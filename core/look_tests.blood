@@ -1,0 +1,57 @@
+/// What charts and pages write, and how exactly.
+namespace redcell
+
+priv fn town_prices() -> Table fails { Error } {
+    parse_csv(std.bytes.of_str("town,price\nOba,144773.28\nKestel,1836\nAvsallar,0.0996969\n"), CsvReader {})?
+}
+
+test "numbers on a chart are as long as asked" {
+    let c = town_prices()?.bars("town", "price")?
+    for (d, first, last) in [(Digits.Usual, ">145K<", ">0.0997<"), (.Count(6), ">144.773K<", ">0.0996969<"), (.All, ">144773.28<", ">0.0996969<")] {
+        let s = c.digits(d).svg()
+        assert s.contains(first) && s.contains(last) && s.contains(">1836<")
+    }
+    // A pointer finds more than the label says.
+    assert c.svg().contains("Oba: 144773</title>")
+    assert c.digits(.All).svg().contains("Oba: 144773.28</title>")
+}
+
+test "fewer digits never cut a whole number" {
+    assert cut(1836.4, 3) == "1836" && cut(1836.4, 5) == "1836.4" && cut(-0.12345, 2) == "-0.12"
+    assert scaled(1234567.0, 3) == "1.23M" && scaled(-15500.0, 2) == "-16K" && scaled(9999.0, 1) == "9999"
+    for x in [0.0f64, 1e-9, 1e300, -1e15, 5e-324] { for n in [0u64, 1, 6, 99] { assert !cut(x, n).contains("nan") && !scaled(x, n).contains("inf") } }
+}
+
+test "pages take the digits too" {
+    let t = town_prices()?
+    assert !t.profile("p")?.contains("144773.28")
+    assert t.profile_with("p", .All)?.contains("144773.28")
+    assert t.html(3).contains(">144773<") && t.html_with(3, .All).contains(">144773.28<") && t.html_with(3, .Count(7)).contains(">144773.3<")
+}
+
+test "a report holds the digits it was asked for" {
+    let t = parse_csv(std.bytes.of_str("size,sold,price\n1.2345678,no,10.5\n2,no,20\n8,yes,80\n9,yes,91\n"), CsvReader {})?
+    let sold = train(t, Training { target: "sold", learner: .Logistic {} })?
+    assert sold.exam(t, "yes", "x")?.shown[0] == "1.23457" && sold.exam_with(t, "yes", "x", .All)?.shown[0] == "1.2345678"
+    assert sold.exam(t, "yes", "x")?.html()?.contains("\"digits\":4") && sold.exam_with(t, "yes", "x", .All)?.html()?.contains("\"digits\":0")
+    let price = train(t, Training { target: "price", learner: .Line {}, features: ["size"] })?
+    assert price.amount_exam_with(t, "x", .Count(8))?.html()?.contains("\"digits\":8")
+}
+
+test "red marks one bar, or all that share the first place" {
+    let t = parse_csv(std.bytes.of_str("a,n\nx,3\ny,3\nz,1\n"), CsvReader {})?
+    assert count_of(t.bars("a", "n")?.svg(), "fill=\"var(--c0)\"><title>") == 2
+    assert count_of(t.histogram("n")?.svg(), "fill=\"var(--c0)\"><title>") == 1
+}
+
+test "the ends of a line are named once" {
+    let t = parse_csv(std.bytes.of_str("m,v\n1,5\n2,9\n3,1\n4,7\n"), CsvReader {})?
+    let s = t.lines("m", ["v"])?.svg()
+    for x in [">9</text>", ">1</text>", ">7</text>"] { assert s.contains("halo said") && s.contains(x) }
+}
+
+test "a long label ends at the edge" {
+    let t = parse_csv(std.bytes.of_str("a,n\nx,-1\ny,248637.85238140268\n"), CsvReader {})?
+    let s = t.bars("a", "n")?.digits(.All).svg()
+    assert s.contains("<text class=\"halo end main\" x=\"640\"") && s.contains(">248637.85238140268<")
+}

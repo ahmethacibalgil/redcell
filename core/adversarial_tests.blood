@@ -7,7 +7,7 @@ priv fn payloads() -> Vec<str> {
         "<script>alert(1)</script>", "</script><script>alert(1)</script>", "</ScRiPt ><img src=x onerror=alert(1)>", "<img src=x onerror=alert(1)>",
         "\"><svg onload=alert(1)>", "' onmouseover='alert(1)", "\" onmouseover=\"alert(1)", "</title><script>alert(1)</script>", "</style><script>alert(1)</script>",
         "</svg><script>alert(1)</script>", "<style>*{display:none}</style>", "<!--", "-->", "]]>", "<![CDATA[", "javascript:alert(1)", "&lt;script&gt;alert(1)&lt;/script&gt;",
-        "@DATA@", "@TITLE@", "@PARTS@", "$${alert(1)}", "`;alert(1);`", "\\\";alert(1);//", "\u{2028}alert(1)", "\0<b>", "{{7*7}}",
+        "@DATA@", "@TITLE@", "@PARTS@", "$${alert(1)}", "`;alert(1);`", "\\\";alert(1);//", "\u{2028}alert(1)", "\0<b>", "\u{1}v5\u{1}", "\u{1}h<b>", "{{7*7}}",
     ]
 }
 

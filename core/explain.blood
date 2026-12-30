@@ -180,11 +180,14 @@ priv fn order_share(a: u64, b: u64) -> f64 {
 
 /// One page on what the model relies on: how much each column matters, and what the first few do to the answer.
 /// `t` should hold rows that it was not trained on.
-pub fn Model.insight(m: Model, t: Table, title: str) -> str fails { Error } {
+pub fn Model.insight(m: Model, t: Table, title: str) -> str fails { Error } { m.insight_with(t, title, .Usual)? }
+
+/// The same with as many digits as you like.
+pub fn Model.insight_with(m: Model, t: Table, title: str, digits: Digits) -> str fails { Error } {
     let known = if t.rows > 2000 { t.sample(2000, 0)? } else { t.clone() }
     let found = m.importance(known, .Usual, 3, 0)?
     let body = "<p>Tested on ${known.rows} rows. ${if m.classes.is_empty() { "Explained variance" } else { "Accuracy" }}: ${short(.Number(std.f64.round(m.score(known)? * 1000.0) / 1000.0))}.</p><h2>What it relies on</h2><p>How much worse it does when a column is mixed up between the rows.</p><div class=\"grid2\">"
-    body.push(Chart { title: "Loss without each column", ..found.head(30).bars("column", "loss")? }.svg())
+    body.push(Chart { title: "Loss without each column", ..found.head(30).bars("column", "loss")? }.digits(digits).svg())
     body.push("</div><h2>What the columns do</h2><p>The mean answer if every row had this value.</p><div class=\"grid2\">")
     for r in 0..std.num.min(found.rows, 6) {
         let name = found.cell("column", r)?.text()
@@ -192,7 +195,7 @@ pub fn Model.insight(m: Model, t: Table, title: str) -> str fails { Error } {
         // Two classes mirror each other, so the second one says it all.
         let answers: Vec<str> = if m.classes.len() == 2 { [shape.columns[2].name.clone()] } else { [c.name.clone() for c in shape.columns[1..std.num.min(shape.columns.len(), COLORS + 1)]] }
         let c = if shape.columns[0].data is .Numbers(_) { shape.lines(name, answers)? } else { shape.bars(name, answers[0])? }
-        body.push(Chart { title: "Answer by $name", ..c }.svg())
+        body.push(Chart { title: "Answer by $name", ..c }.digits(digits).svg())
     }
     body.push("</div>")
     page_of(title, body)

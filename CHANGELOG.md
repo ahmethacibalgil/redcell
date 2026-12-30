@@ -2,6 +2,16 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Before `1.0.0` any version may break compatibility.
 
+## [Unreleased]
+
+### Added
+- `Chart.digits` sets how exactly a chart writes its numbers: `.Usual`, `.Count(6)` or `.All`. `profile_with`, `insight_with`, `exam_with`, `amount_exam_with` and `html_with` do the same for pages and tables.
+
+### Changed
+- Charts and pages have a look of their own. Red marks what to see first, groups differ in shape as well as in color, lines name their highest, lowest and last value, and histograms mark the median.
+- Labels on charts and summaries on pages are shorter: `145K` instead of `144.773K`. `.digits(.Count(6))` brings the old length back.
+- `Exam` and `AmountExam` have a new field `digits`, with a default.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

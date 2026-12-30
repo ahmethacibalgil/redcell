@@ -54,7 +54,10 @@ test "a missing number leaves its row out and breaks its line" {
     let t = sample_table()?
     assert count_of(t.scatter("day", "a", "")?.svg(), "class=\"dot\"") == 3
     let trace = t.lines("day", ["a"])?.svg()
-    assert count_of(trace, "M") == 2
+    // Only the path itself, as names of fonts hold an M too.
+    let paths = [part.clone() for part in trace.split("<path d=\"")]
+    let path = [part.clone() for part in paths[1].split("\"")]
+    assert paths.len() == 2 && count_of(path[0], "M") == 2
 }
 
 test "one value alone can be drawn" {
@@ -93,7 +96,7 @@ test "an exam shows texts and missing cells" {
 
 test "a snug axis ends where the numbers end" {
     let x = snug(1.0, 12.0, 0.0, 100.0)
-    assert ticks(x) == [5.0, 10.0]
+    assert ticks(x) == [2.0, 4.0, 6.0, 8.0, 10.0, 12.0]
     assert spot(x, 1.0) == 0.0 && spot(x, 12.0) == 100.0
 }
 

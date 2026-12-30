@@ -207,7 +207,8 @@ const d = JSON.parse(document.getElementById('data').textContent)
 const decimals = gap => Math.min(20, Math.max(0, Math.ceil(-Math.log10(gap))))
 const written = (v, gap) => Math.abs(v) >= 1e15 || gap < 1e-9 ? String(Number(v.toPrecision(12))) : new Intl.NumberFormat('en', { maximumFractionDigits: decimals(gap) }).format(v)
 const step = d.ticks[1] - d.ticks[0]
-const big = v => written(v, Math.min(step, d.mean || step) / 100)
+const whole = v => Math.max(1, Math.floor(Math.log10(Math.abs(v) || 1)) + 1)
+const big = v => d.digits === 0 ? String(v) : d.digits !== 4 ? new Intl.NumberFormat('en', { maximumSignificantDigits: Math.min(17, Math.max(d.digits, whole(v))) }).format(v) : written(v, Math.min(step, d.mean || step) / 100)
 const tick = v => Math.abs(v) >= 1e7 && step >= Math.abs(v) / 1000 ? new Intl.NumberFormat('en', { notation: 'compact', maximumSignificantDigits: 5 }).format(v) : written(v, step / 10)
 $('title').textContent = d.title
 $('lead').textContent = `Each dot is one of ${n} tested cases. On the diagonal the model is right, above it the answer is too high, below it too low.`
@@ -266,16 +267,19 @@ pick(chosen)
 </html>
 "##
 
-priv const REPORT_LOOK: str = r##":root { --bg: #f7f5f2; --ink: #231f20; --soft: #6d6466; --line: #d9d2cc; --pos: #c2183a; --neg: #257de0; --wash: #c2183a12; --panel: #ffffff }
-@media (prefers-color-scheme: dark) { :root { --bg: #171314; --ink: #f1eae6; --soft: #a99ea0; --line: #3b3234; --pos: #e0567f; --neg: #338ced; --wash: #e0567f1c; --panel: #201a1c } }
+priv const REPORT_LOOK: str = r##":root { --bg: #f7f5f2; --ink: #1a1716; --soft: #6b6460; --line: #ddd8d2; --pos: #c2183a; --neg: #7d746b; --wash: #c2183a12; --panel: #efebe6 }
+@media (prefers-color-scheme: dark) { :root { --bg: #0e0d0d; --ink: #f1ece6; --soft: #958d87; --line: #2a2726; --pos: #e8304f; --neg: #cfc6b8; --wash: #e8304f1f; --panel: #191716 } }
 * { box-sizing: border-box }
-body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, sans-serif }
-main { max-width: 1120px; margin: 0 auto; padding: 32px 20px 64px }
-h1 { font-size: 26px; line-height: 1.2; margin: 0 0 4px; text-wrap: balance }
-h2 { font-size: 15px; margin: 0 0 8px }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace }
+main { max-width: 1120px; margin: 0 auto; padding: 44px 24px 80px }
+h1 { font-size: 26px; line-height: 1.2; margin: 0 0 6px; display: flex; gap: 14px; align-items: center }
+h1::before { content: ""; flex: none; width: 20px; height: 20px; border-radius: 50%; background: radial-gradient(circle, color-mix(in oklab, var(--pos) 55%, #000) 0 22%, var(--pos) 62%) }
+h2 { font-size: 14px; margin: 0 0 10px }
+section { border-top: 1px solid var(--line); padding-top: 14px; position: relative }
+section::before { content: ""; position: absolute; left: 0; top: -2px; width: 28px; height: 3px; background: var(--pos) }
 p { margin: 0; color: var(--soft) }
 .field { margin-top: 24px; touch-action: none; cursor: ew-resize; display: block; width: 100%; height: auto }
-svg text { fill: var(--soft); font: 12px system-ui, sans-serif }
+svg text { fill: var(--soft); font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace }
 svg .count { fill: var(--ink); font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums }
 .cell { cursor: pointer; stroke: transparent; stroke-width: 6; paint-order: stroke }
 .cell.pos { fill: var(--pos) } .cell.neg { fill: var(--neg) }
@@ -285,10 +289,10 @@ svg .count { fill: var(--ink); font-size: 22px; font-weight: 650; font-variant-n
 .controls { display: flex; flex-wrap: wrap; gap: 12px 28px; align-items: end; margin: 16px 0 28px }
 label { display: grid; gap: 4px; color: var(--soft); font-size: 13px }
 input[type=range] { width: min(340px, 80vw); accent-color: var(--pos) }
-input[type=number] { width: 88px; font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px }
-button { font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; cursor: pointer }
-button:hover { border-color: var(--ink) }
-:focus-visible { outline: 2px solid var(--neg); outline-offset: 2px }
+input[type=number] { width: 88px; font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); padding: 5px 8px }
+button { font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); padding: 6px 12px; cursor: pointer }
+button:hover { border-color: var(--pos) }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px }
 .below { display: grid; grid-template-columns: 340px 1fr; gap: 36px; align-items: start }
 @media (max-width: 800px) { .below { grid-template-columns: 1fr } }
 dl { display: grid; grid-template-columns: 1fr auto; gap: 2px 16px; margin: 12px 0 0 }
@@ -317,7 +321,7 @@ const html = (name, parent, text) => {
   return n
 }
 const pct = x => (100 * x).toFixed(1) + '%'
-const num = x => String(Number(x.toPrecision(4)))
+const num = x => d.digits ? String(Number(x.toPrecision(d.digits))) : String(x)
 const cols = d.features.length
 function why(i, legend) {
   const t = $('why'); t.textContent = ''

@@ -205,14 +205,15 @@ priv fn shift_chart(s: Shift) -> Chart {
     let a = Axis { low: 0.0, ..axis(0.0, 100.0 * top, BOTTOM, TOP) }
     let body = ""
     draw_down(a, "% of the rows", mut body)
-    draw_legend(["training", "now"], false, false, mut body)
+    draw_legend(["now", "training"], false, false, mut body)
     let wide = (RIGHT - LEFT) / shown.len().to_f64()
     for k in 0..shown.len() {
         let i = shown[k]
         for side in 0..2u64 {
             let share = if side == 0 { s.before[i] } else { s.now[i] }
             let (x, y) = (LEFT + wide * (k.to_f64() + 0.1 + 0.4 * side.to_f64()), spot(a, 100.0 * share))
-            body.push("<rect x=\"${trim(x)}\" y=\"${trim(y)}\" width=\"${trim(std.f64.max(wide * 0.4 - 1.0, 1.0))}\" height=\"${trim(std.f64.max(BOTTOM - y, 0.5))}\" fill=\"var(--c$side)\"><title>${caption(s.labels[i])}: ${percent(s.before[i])} before, ${percent(s.now[i])} now</title></rect>")
+            body.push("<rect x=\"${trim(x)}\" y=\"${trim(y)}\" width=\"${trim(std.f64.max(wide * 0.4 - 1.0, 1.0))}\" height=\"${trim(std.f64.max(BOTTOM - y, 0.5))}\" fill=\"${if side == 1 { "var(--c0)" } else { "url(#hs-dots)" }}\"><title>${caption(s.labels[i])}: ${percent(s.before[i])} before, ${percent(s.now[i])} now</title></rect>")
+            if side == 0 && share > 0.0 { body.push("<rect x=\"${trim(x)}\" y=\"${trim(y)}\" width=\"${trim(std.f64.max(wide * 0.4 - 1.0, 1.0))}\" height=\"2\" fill=\"var(--bone)\"/>") }
         }
         if shown.len() <= 6 { body.push("<text class=\"mid\" x=\"${trim(LEFT + wide * (k.to_f64() + 0.5))}\" y=\"${trim(BOTTOM + 18.0)}\">${escape(clipped(s.labels[i], 14))}</text>") }
     }
@@ -221,7 +222,10 @@ priv fn shift_chart(s: Shift) -> Chart {
 }
 
 /// One page that says what changed and shows the most changed columns.
-pub fn Drift.html(d: Drift, title: str) -> str fails { Error } {
+pub fn Drift.html(d: Drift, title: str) -> str fails { Error } { d.html_with(title, .Usual)? }
+
+/// The same with as many digits as you like.
+pub fn Drift.html_with(d: Drift, title: str, digits: Digits) -> str fails { Error } {
     let body = "<p>${d.rows_now} new rows against ${d.rows_before} training rows.</p><h2>In short</h2>"
     let notes = d.notes()
     if notes.is_empty() { body.push("<p>Nothing has changed more than chance would explain.</p>") }
@@ -230,8 +234,8 @@ pub fn Drift.html(d: Drift, title: str) -> str fails { Error } {
         for n in notes { body.push("<li>${escape(clipped(n, 300))}</li>") }
         body.push("</ul>")
     }
-    body.push("<h2>Every column</h2><p>An index below 0.1 means little has changed, above 0.25 a lot. p is how often chance alone would do this.</p>${d.table()?.html(1000)}<h2>Before and now</h2><div class=\"grid2\">")
-    for i in 0..std.num.min(d.shifts.len(), 12) { body.push(shift_chart(d.shifts[i]).svg()) }
+    body.push("<h2>Every column</h2><p>An index below 0.1 means little has changed, above 0.25 a lot. p is how often chance alone would do this.</p>${summary_html(d.table()?, digits)}<h2>Before and now</h2><div class=\"grid2\">")
+    for i in 0..std.num.min(d.shifts.len(), 12) { body.push(shift_chart(d.shifts[i]).digits(digits).svg()) }
     body.push("</div>")
     page_of(title, body)
 }
@@ -244,9 +248,12 @@ priv fn is_sound_usual(u: Usual) -> bool {
 }
 
 /// All trials of a search on one page.
-pub fn Board.html(b: Board, title: str) -> str fails { Error } {
+pub fn Board.html(b: Board, title: str) -> str fails { Error } { b.html_with(title, .Usual)? }
+
+/// The same with as many digits as you like.
+pub fn Board.html_with(b: Board, title: str, digits: Digits) -> str fails { Error } {
     let shown = b.table()?.with_places()?
-    let body = "<p>${b.trials.len()} ways to learn, the best first. The measure is ${std.text.lower("${b.metric}".replace("Metric.", ""))}, and more is better.</p><div class=\"grid2\" style=\"margin-top:24px\">${board_chart(b).svg()}</div><h2>All of them</h2><p>The spread says how much a score depends on the rows. Ways that are closer than that are as good as each other.</p>${shown.html(1000)}"
+    let body = "<p>${b.trials.len()} ways to learn, the best first. The measure is ${std.text.lower("${b.metric}".replace("Metric.", ""))}, and more is better.</p><div class=\"grid2\" style=\"margin-top:24px\">${board_chart(b).digits(digits).svg()}</div><h2>All of them</h2><p>The spread says how much a score depends on the rows. Ways that are closer than that are as good as each other.</p>${summary_html(shown, digits)}"
     page_of(title, body)
 }
 
@@ -267,13 +274,14 @@ priv fn board_chart(b: Board) -> Chart {
         most = std.f64.max(most, s)
     } }
     let a = snug(least, most, 60.0, 600.0)
-    let bottom = 64.0 + 22.0 * rows.to_f64()
-    let body = "<text x=\"16\" y=\"46\">place, and the scores of all folds</text>"
-    for t in ticks(a) { body.push("<line class=\"grid\" x1=\"${trim(spot(a, t))}\" x2=\"${trim(spot(a, t))}\" y1=\"56\" y2=\"${trim(bottom)}\"/><text class=\"mid\" x=\"${trim(spot(a, t))}\" y=\"${trim(bottom + 18.0)}\">${label(t)}</text>") }
+    let bottom = 72.0 + 22.0 * rows.to_f64()
+    let body = "<text x=\"0\" y=\"50\">place, and the scores of all folds</text>"
+    for t in ticks(a) { body.push("<line class=\"rule\" x1=\"${trim(spot(a, t))}\" x2=\"${trim(spot(a, t))}\" y1=\"62\" y2=\"${trim(bottom)}\"/><text class=\"mid\" x=\"${trim(spot(a, t))}\" y=\"${trim(bottom + 18.0)}\">${on_axis(t)}</text>") }
     for i in 0..rows {
-        let y = 72.0 + 22.0 * i.to_f64()
+        let y = 80.0 + 22.0 * i.to_f64()
         let s = sorted(b.trials[shown[i]].scores)
-        body.push("<text class=\"end\" x=\"40\" y=\"${trim(y + 4.0)}\">${i + 1}</text><line x1=\"${trim(spot(a, s[0]))}\" x2=\"${trim(spot(a, s[s.len() - 1]))}\" y1=\"${trim(y)}\" y2=\"${trim(y)}\" stroke=\"var(--c1)\" stroke-width=\"3\" stroke-linecap=\"round\" opacity=\"0.5\"/><circle class=\"dot\" cx=\"${trim(spot(a, b.trials[shown[i]].score))}\" cy=\"${trim(y)}\" r=\"6\" fill=\"var(--c1)\"><title>${escape(clipped("${told(b.trials[shown[i]].way.learner)}", 200))}: ${short(.Number(b.trials[shown[i]].score))}</title></circle>")
+        let color = if i == 0 { "var(--c0)" } else { "var(--bone)" }
+        body.push("<text class=\"end\" x=\"40\" y=\"${trim(y + 4.0)}\">${i + 1}</text><line x1=\"${trim(spot(a, s[0]))}\" x2=\"${trim(spot(a, s[s.len() - 1]))}\" y1=\"${trim(y)}\" y2=\"${trim(y)}\" stroke=\"$color\" stroke-width=\"3\" opacity=\"0.45\"/><circle class=\"dot\" cx=\"${trim(spot(a, b.trials[shown[i]].score))}\" cy=\"${trim(y)}\" r=\"6\" fill=\"$color\"><title>${escape(clipped("${told(b.trials[shown[i]].way.learner)}", 200))}: ${on_hover(b.trials[shown[i]].score)}</title></circle>")
     }
     Chart { title: "The best ways", body, height: bottom + 32.0 }
 }

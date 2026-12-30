@@ -27,6 +27,22 @@ Models of amounts, such as prices, have a report of their own: true against pred
 
 Each is one HTML file that loads nothing from the network. **It contains the rows the model was tested on**, so do not share it if they are private.
 
+## Charts
+
+![A scatter plot, bars, boxes and a line from the same table](docs/charts.png)
+
+Red marks what to see first: the longest bar, the median, the group in question. The rest stays in gray tones, and groups differ in shape as well as in color. Charts are SVG, follow light and dark mode and show the values of a mark under the pointer.
+
+Labels are short, such as `145K`. If you need more, ask for it:
+
+```blood
+chart.digits(.Count(6)).svg()      // 144.773K
+chart.digits(.All).svg()           // 144773.28
+t.profile_with("Flats", .All)?     // the same for a whole page
+```
+
+`html_with`, `insight_with`, `exam_with` and `amount_exam_with` take digits too. This only changes what is written. All calculations use the full numbers.
+
 ## Install
 
 ```sh
@@ -95,7 +111,7 @@ let report = model.exam(unseen, "yes", "Which flats does this model get wrong?")
 | `t.filter`, `t.fill`, `t.sort`, `t.group`, `t.join`, `t.pivot`, `t.split` | A new `Table`; only `t.put` and `t.join_here` change one |
 | `t.rolling`, `t.lag`, `t.smooth`, `t.rank`, `t.group_value`, `t.dates` | The table with one or more new columns |
 | `welch`, `mann_whitney`, `chi_square`, `anova`, `difference_range` | Whether groups differ, and by how much |
-| `t.histogram`, `t.scatter`, `t.lines`, `t.bars`, `t.boxes`, `t.heat` | A `Chart`, with `chart.svg()` |
+| `t.histogram`, `t.scatter`, `t.lines`, `t.bars`, `t.boxes`, `t.heat` | A `Chart`, with `chart.svg()` and `chart.digits(...)` |
 | `train(t, Training { target, learner })`, `train_wide(...)` | A `Model`. Learners: `.Line`, `.Lasso`, `.Huber`, `.Quantile`, `.Logistic`, `.Neighbors`, `.Tree`, `.Forest`, `.Boost`, `.Binned` |
 | `t.choose(Choosing { target })` | Which columns can go, and why |
 | `automl(t, AutoMl { target })`, `tune(t, ways, Search {})` | A board of tried ways, and the best model |

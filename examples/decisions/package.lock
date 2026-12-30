@@ -1,0 +1,43 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "cel"
+      url: "https://github.com/ahmethacibalgil/blood-cel.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "3b65ad943a04c39f22ae1caecb8e3c0cd3f4d8e8"
+      hash: "blake3:a6da115f490e901cfb8f82ae323eeced7cb29048821cbd0a4230952d3133be83"
+      path: "core"
+      deps: ["regex"]
+    }
+    LockedDep {
+      name: "csv"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:cbf194e0d968f8417a1b97ada750405a935e8c96661251dd521d9a08ab018176"
+      path: "pkg/csv"
+    }
+    LockedDep {
+      name: "redcell"
+      url: "https://github.com/ahmethacibalgil/redcell.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "fdc13ecef33232e477fea91cf7c7849bc5e3c039"
+      hash: "blake3:8aa30dd346c2b153ae3acb37575a00df85e0c6d4f12c1c4e7cbdbb10cecbae40"
+      path: "core"
+      deps: ["csv"]
+      caps: [.Fs, .Scheduler]
+    }
+    LockedDep {
+      name: "regex"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:dafa68882863000d06eb17bad561261bfc732f9e62593191d47f14a988cad823"
+      path: "pkg/regex"
+    }
+  ]
+}
